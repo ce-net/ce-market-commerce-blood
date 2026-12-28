@@ -49,6 +49,16 @@ pub enum EscrowError {
     EmptyDisputeReason,
 }
 
+priv fn has_ctrl_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
 /// Create a new fail-closed escrow order in `OrderState.Created`.
 pub fn create_order(
     listing: Listing,
@@ -67,10 +77,10 @@ pub fn create_order(
     if !listing.active {
         fail .InactiveListing
     }
-    if buyer_id.trim().is_empty() {
+    if buyer_id.trim().is_empty() || has_ctrl_char(buyer_id) {
         fail .EmptyBuyer
     }
-    if buyer_id == listing.seller_id {
+    if ascii_lower(buyer_id.trim()) == ascii_lower(listing.seller_id.trim()) {
         fail .SelfBuyNotAllowed
     }
     if qty == 0 {
@@ -116,7 +126,7 @@ pub fn fund_order(order: EscrowOrder, payment_ref: str, now_s: u64) -> EscrowOrd
     if !(order.state is OrderState.Created) {
         fail .InvalidStateTransition
     }
-    if payment_ref.trim().is_empty() {
+    if payment_ref.trim().is_empty() || has_ctrl_char(payment_ref) {
         fail .EmptyPaymentRef
     }
     EscrowOrder {
@@ -146,7 +156,7 @@ pub fn mark_delivered(order: EscrowOrder, proof_ref: str, now_s: u64) -> EscrowO
     if !(order.state is OrderState.Funded) {
         fail .InvalidStateTransition
     }
-    if proof_ref.trim().is_empty() {
+    if proof_ref.trim().is_empty() || has_ctrl_char(proof_ref) {
         fail .EmptyProofRef
     }
     EscrowOrder {
@@ -177,7 +187,7 @@ pub fn release_payout(order: EscrowOrder, owner_sig_ref: str, now_s: u64) -> Esc
     if !(order.state is OrderState.Delivered) {
         fail .InvalidStateTransition
     }
-    if owner_sig_ref.trim().is_empty() {
+    if owner_sig_ref.trim().is_empty() || has_ctrl_char(owner_sig_ref) {
         fail .MissingOwnerSignature
     }
     EscrowOrder {
@@ -240,7 +250,7 @@ pub fn refund_order(order: EscrowOrder, owner_sig_ref: str, now_s: u64) -> Escro
     if !allowed {
         fail .InvalidStateTransition
     }
-    if owner_sig_ref.trim().is_empty() {
+    if owner_sig_ref.trim().is_empty() || has_ctrl_char(owner_sig_ref) {
         fail .MissingOwnerSignature
     }
     EscrowOrder {

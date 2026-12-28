@@ -681,3 +681,60 @@ test "match_compute_offer rejects self-match, low trust, overload (>85%), budget
     // Invalid fee_bps (>10000) fails closed with None
     assert match_compute_offer(edge_load_offers, base_req, 10001).is_none()
 }
+
+test "security audit: strict ce:// URI validation, case/whitespace self-buy bypasses, and empty buyer_id" {
+    // is_valid_ce_uri rejects control chars, path traversal, userinfo/query/fragment/backslash, bad hosts
+    assert !is_valid_ce_uri("ce://cell/../../etc/passwd")
+    assert !is_valid_ce_uri("ce://evil@good/op")
+    assert !is_valid_ce_uri("ce://host/op?x=1")
+    assert !is_valid_ce_uri("ce://host/op#frag")
+    assert !is_valid_ce_uri("ce://host\\evil")
+    assert !is_valid_ce_uri("ce://host/op\u{0000}")
+    assert !is_valid_ce_uri("ce://..host/op")
+    assert !is_valid_ce_uri("ce://-bad/op")
+    assert !is_valid_ce_uri("ce://a..b/op")
+    assert is_valid_ce_uri("ce://cell/market.catalog/list")
+
+    // Escrow self-buy bypass via uppercase or padded buyer_id must fail with SelfBuyNotAllowed
+    let listing = sample_capability_listing()
+    let res_upper = try create_order(listing, "SELLER-ALICE", 1, 250, 100)
+    assert res_upper == .Err(EscrowError.SelfBuyNotAllowed)
+    let res_padded = try create_order(listing, "  seller-alice  ", 1, 250, 100)
+    assert res_padded == .Err(EscrowError.SelfBuyNotAllowed)
+
+    // Escrow refs with control characters must be rejected
+    let ord = create_order(listing, "buyer-bob", 1, 250, 100)?
+    assert (try fund_order(ord, "pay-1\r\n", 101)) == .Err(EscrowError.EmptyPaymentRef)
+    let funded = fund_order(ord, "pay-1", 101)?
+    assert (try mark_delivered(funded, "proof\u{0000}", 102)) == .Err(EscrowError.EmptyProofRef)
+    let delivered = mark_delivered(funded, "proof-1", 102)?
+    assert (try release_payout(delivered, "sig\nforged", 103)) == .Err(EscrowError.MissingOwnerSignature)
+
+    // Compute match rejects empty/whitespace buyer_id and case/whitespace self-match
+    let offers: [ComputeOffer; 1] = [
+        sample_compute_offer("off-1", "node-1", "seller-alice", 24, 16, 5000, Currency.Usd, 30, 10, true),
+    ]
+    let empty_buyer_req = ComputeRequest {
+        req_id: "req-empty",
+        buyer_id: "   ",
+        min_vram_gb: 16,
+        min_cpu_cores: 8,
+        duration_minutes: 60,
+        max_budget_minor: 10000,
+        currency: Currency.Usd,
+        buyer_trust_score: 80,
+    }
+    assert match_compute_offer(offers, empty_buyer_req, 250).is_none()
+
+    let upper_self_req = ComputeRequest {
+        req_id: "req-self-upper",
+        buyer_id: "  SELLER-ALICE ",
+        min_vram_gb: 16,
+        min_cpu_cores: 8,
+        duration_minutes: 60,
+        max_budget_minor: 10000,
+        currency: Currency.Usd,
+        buyer_trust_score: 80,
+    }
+    assert match_compute_offer(offers, upper_self_req, 250).is_none()
+}

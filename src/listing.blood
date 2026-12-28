@@ -29,7 +29,19 @@ pub enum ListingError {
     InvalidCapabilityUri,
 }
 
-/// Checks whether a string is a valid non-empty `ce://` capability URI with no whitespace.
+priv fn is_ce_host_byte(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_upper = b >= 65 && b <= 90
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_upper || is_digit || b == 46 || b == 45 || b == 95
+}
+
+priv fn is_ce_seg_byte(b: u8) -> bool {
+    is_ce_host_byte(b) || b == 58 || b == 126
+}
+
+/// Checks whether a string is a valid non-empty `ce://` capability URI with no
+/// control characters, whitespace, query/fragment/userinfo/backslash injection, or path traversal.
 pub fn is_valid_ce_uri(uri: str) -> bool {
     if !uri.starts_with("ce://") {
         return false
@@ -37,11 +49,51 @@ pub fn is_valid_ce_uri(uri: str) -> bool {
     if uri.len() <= 5 {
         return false
     }
-    if uri.starts_with("ce:///") {
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b <= 32 || b == 127 || b == 64 || b == 63 || b == 35 || b == 92 {
+            return false
+        }
+    }
+    let rest = uri[5..uri.len()]
+    let slash_idx = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let host = rest[0..slash_idx]
+    if host.is_empty() {
         return false
     }
-    if uri.contains(" ") || uri.contains("\t") || uri.contains("\n") || uri.contains("\r") {
+    let first = host.byte(0)
+    let last = host.byte(host.len() - 1)
+    if first == 46 || first == 45 || last == 46 || last == 45 {
         return false
+    }
+    let prev_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !is_ce_host_byte(b) {
+            return false
+        }
+        if b == 46 && prev_dot {
+            return false
+        }
+        prev_dot = b == 46
+    }
+    if slash_idx < rest.len() {
+        let raw_path = rest[slash_idx + 1..rest.len()].clone()
+        let parts = raw_path.split("/")
+        for i in 0..parts.len() {
+            let seg = parts[i]
+            if seg.is_empty() {
+                continue
+            }
+            if seg == "." || seg == ".." {
+                return false
+            }
+            for j in 0..seg.len() {
+                if !is_ce_seg_byte(seg.byte(j)) {
+                    return false
+                }
+            }
+        }
     }
     true
 }
