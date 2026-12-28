@@ -1,0 +1,128 @@
+namespace ce_market_commerce
+
+pub const MAX_COMPUTE_LOAD_PCT: u32 = 85
+pub const MINUTES_PER_HOUR: u64 = 60
+
+@derive(Eq, std.Json)
+pub struct ComputeOffer {
+    pub offer_id: str,
+    pub node_id: str,
+    pub seller_id: str,
+    pub gpu_name: str,
+    pub vram_gb: u32,
+    pub cpu_cores: u32,
+    pub price_per_hour_minor: u64,
+    pub currency: Currency,
+    pub max_load_pct: u32,
+    pub min_trust_score: u32,
+    pub active: bool,
+}
+
+@derive(Eq, std.Json)
+pub struct ComputeRequest {
+    pub req_id: str,
+    pub buyer_id: str,
+    pub min_vram_gb: u32,
+    pub min_cpu_cores: u32,
+    pub duration_minutes: u64,
+    pub max_budget_minor: u64,
+    pub currency: Currency,
+    pub buyer_trust_score: u32,
+}
+
+@derive(Eq, std.Json)
+pub struct ComputeMatch {
+    pub offer_id: str,
+    pub node_id: str,
+    pub seller_id: str,
+    pub total_minor: u64,
+    pub fee_minor: u64,
+    pub seller_payout_minor: u64,
+    pub currency: Currency,
+}
+
+/// Ceiling-rounded integer minor-unit cost for a compute reservation:
+/// `ceil(price_per_hour_minor * max(duration_minutes, 1) / 60)`.
+/// Uses checked multiplication and quotient/remainder decomposition to prevent u64 overflow.
+pub fn quote_compute_minor(price_per_hour_minor: u64, duration_minutes: u64) -> u64 fails { MoneyError } {
+    let mins: u64 = if duration_minutes == 0 { 1 } else { duration_minutes }
+    let prod = checked_mul_u64(price_per_hour_minor, mins)?
+    let q = prod / MINUTES_PER_HOUR
+    let r = prod % MINUTES_PER_HOUR
+    if r == 0 { q } else { q + 1 }
+}
+
+/// Find the cheapest active compute offer matching all hardware, trust, load, currency,
+/// self-match, and budget constraints, returning an exact fee-split `ComputeMatch`.
+pub fn match_compute_offer(
+    offers: [ComputeOffer],
+    req: ComputeRequest,
+    fee_bps: u64,
+) -> Option<ComputeMatch> {
+    if fee_bps > MAX_FEE_BPS {
+        return .None
+    }
+
+    let found: bool = false
+    let best_idx: u64 = 0
+    let best_total: u64 = 0
+    let i: u64 = 0
+
+    while i < offers.len() {
+        let offer: view ComputeOffer = offers[i]
+        let eligible = offer.active
+            && offer.currency == req.currency
+            && offer.vram_gb >= req.min_vram_gb
+            && offer.cpu_cores >= req.min_cpu_cores
+            && offer.seller_id != req.buyer_id
+            && req.buyer_trust_score >= offer.min_trust_score
+            && offer.max_load_pct <= MAX_COMPUTE_LOAD_PCT
+
+        if eligible {
+            let quoted = try quote_compute_minor(offer.price_per_hour_minor, req.duration_minutes)
+            if quoted is .Ok(total) {
+                if total <= req.max_budget_minor {
+                    let is_better = if !found {
+                        true
+                    } else if total < best_total {
+                        true
+                    } else if total == best_total {
+                        offer.offer_id < offers[best_idx].offer_id
+                    } else {
+                        false
+                    }
+                    if is_better {
+                        found = true
+                        best_idx = i
+                        best_total = total
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if !found {
+        return .None
+    }
+
+    let winner: view ComputeOffer = offers[best_idx]
+    let fee_res = try platform_fee_bps(best_total, fee_bps)
+    let payout_res = try seller_payout_minor(best_total, fee_bps)
+    let .Ok(fee) = fee_res else {
+        return .None
+    }
+    let .Ok(payout) = payout_res else {
+        return .None
+    }
+
+    .Some(ComputeMatch {
+        offer_id: winner.offer_id.clone(),
+        node_id: winner.node_id.clone(),
+        seller_id: winner.seller_id.clone(),
+        total_minor: best_total,
+        fee_minor: fee,
+        seller_payout_minor: payout,
+        currency: winner.currency,
+    })
+}
