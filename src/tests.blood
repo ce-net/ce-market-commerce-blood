@@ -494,3 +494,34 @@ test "filter_by_currency returns only matching currency listings" {
     assert eur.len() == 1
     assert eur[0].currency == Currency.Eur
 }
+
+// === C-ABI FFI export tests ===
+
+test "ffi exports compute platform fees and fail closed on invalid bps" {
+    // 2.50% (250 bps) of 100_000 minor units = 2_500
+    assert cmc_platform_fee_bps(100_000, 250) == 2_500
+    // 0 bps -> 0 fee
+    assert cmc_platform_fee_bps(99_999, 0) == 0
+    // 10000 bps (100%) -> full amount, even at u64::MAX without overflow
+    assert cmc_platform_fee_bps(42_500, MAX_FEE_BPS) == 42_500
+    assert cmc_platform_fee_bps(std.u64.MAX, MAX_FEE_BPS) == std.u64.MAX
+    // Out-of-range fee_bps (> 10000) returns fail-closed sentinel std.u64.MAX
+    assert cmc_platform_fee_bps(100_000, 10_001) == std.u64.MAX
+    assert cmc_platform_fee_bps(0, 25_000) == std.u64.MAX
+}
+
+test "ffi exports validate ce:// URIs and reject invalid UTF-8 or non-ce schemes" {
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://market/caps/pq-relay")) == 1u8
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://market")) == 1u8
+
+    // Reject non-ce:// schemes, empty authority, whitespace, and empty slices
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("https://market.ce-net.com")) == 0u8
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://")) == 0u8
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce:///leading-slash")) == 0u8
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://market/has space")) == 0u8
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("")) == 0u8
+
+    // Reject invalid UTF-8 bytes fail-closed
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    assert cmc_is_valid_ce_uri(bad_utf8) == 0u8
+}

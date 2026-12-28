@@ -1,0 +1,24 @@
+namespace ce_market_commerce
+
+// Clean C-ABI exports (`cmc_*`) for drop-in staticlib / cdylib linking from Rust or C.
+// Every export is fail-closed on invalid UTF-8 or out-of-range inputs and delegates directly
+// to the pure Blood commerce modules with zero duplicated logic.
+
+/// Computes the checked integer platform fee in minor units for `amount_minor` at `fee_bps` (0..=10000).
+/// Fail-closed: returns `std.u64.MAX` (`u64::MAX`) if `fee_bps > MAX_FEE_BPS`.
+@export("cmc_platform_fee_bps")
+pub fn cmc_platform_fee_bps(amount_minor: u64, fee_bps: u64) -> u64 {
+    platform_fee_bps(amount_minor, fee_bps) catch {
+        MoneyError.InvalidFeeBps => std.u64.MAX
+        MoneyError.Overflow => std.u64.MAX
+    }
+}
+
+/// Returns `1` iff `uri` is valid UTF-8 and passes `is_valid_ce_uri`; `0` otherwise.
+@export("cmc_is_valid_ce_uri")
+pub fn cmc_is_valid_ce_uri(uri: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(uri) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    if is_valid_ce_uri(s) { 1u8 } else { 0u8 }
+}
