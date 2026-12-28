@@ -1,0 +1,76 @@
+namespace ce_market_commerce
+
+@derive(Copy, Eq, std.Json)
+pub enum ListingKind {
+    Capability,
+    Service,
+    Compute,
+    Hardware,
+}
+
+@derive(Eq, std.Json)
+pub struct Listing {
+    pub id: str,
+    pub title: str,
+    pub seller_id: str,
+    pub kind: ListingKind,
+    pub capability_uri: str,
+    pub price_minor: u64,
+    pub currency: Currency,
+    pub active: bool,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ListingError {
+    EmptyId,
+    EmptyTitle,
+    EmptySeller,
+    ZeroPrice,
+    InvalidCapabilityUri,
+}
+
+/// Checks whether a string is a valid non-empty `ce://` capability URI with no whitespace.
+pub fn is_valid_ce_uri(uri: str) -> bool {
+    if !uri.starts_with("ce://") {
+        return false
+    }
+    if uri.len() <= 5 {
+        return false
+    }
+    if uri.starts_with("ce:///") {
+        return false
+    }
+    if uri.contains(" ") || uri.contains("\t") || uri.contains("\n") || uri.contains("\r") {
+        return false
+    }
+    true
+}
+
+/// Returns the listing's unit price as a `Money` value.
+pub fn listing_money(listing: Listing) -> Money {
+    Money {
+        amount_minor: listing.price_minor,
+        currency: listing.currency,
+    }
+}
+
+/// Fail-closed validation for a marketplace listing.
+pub fn validate_listing(listing: Listing) fails { ListingError } {
+    if listing.id.trim().is_empty() {
+        fail .EmptyId
+    }
+    if listing.title.trim().is_empty() {
+        fail .EmptyTitle
+    }
+    if listing.seller_id.trim().is_empty() {
+        fail .EmptySeller
+    }
+    if listing.price_minor == 0 {
+        fail .ZeroPrice
+    }
+    if listing.kind is ListingKind.Capability {
+        if !is_valid_ce_uri(listing.capability_uri) {
+            fail .InvalidCapabilityUri
+        }
+    }
+}

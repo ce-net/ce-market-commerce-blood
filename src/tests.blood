@@ -1,0 +1,371 @@
+namespace ce_market_commerce
+
+priv fn sample_capability_listing() -> Listing {
+    Listing {
+        id: "cap-001",
+        title: "Post-Quantum Mesh Relay Access",
+        seller_id: "seller-alice",
+        kind: ListingKind.Capability,
+        capability_uri: "ce://market/caps/pq-relay",
+        price_minor: 25000,
+        currency: Currency.Usd,
+        active: true,
+    }
+}
+
+priv fn sample_service_listing(currency: Currency) -> Listing {
+    Listing {
+        id: "svc-001",
+        title: "PCB Autorouting & DRC Audit",
+        seller_id: "seller-bob",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: 150000,
+        currency: currency,
+        active: true,
+    }
+}
+
+test "currencies and money json round-trip" {
+    let usd = Money { amount_minor: 1999, currency: Currency.Usd }
+    let kes = Money { amount_minor: 500000, currency: Currency.Kes }
+    let eur = Money { amount_minor: 4250, currency: Currency.Eur }
+
+    let usd_dec = std.json.decode<Money>(std.json.encode(usd))?
+    let kes_dec = std.json.decode<Money>(std.json.encode(kes))?
+    let eur_dec = std.json.decode<Money>(std.json.encode(eur))?
+
+    assert usd_dec == usd
+    assert kes_dec == kes
+    assert eur_dec == eur
+}
+
+test "fee split invariant across edge cases and zero overflow" {
+    let amounts: Vec<u64> = [0, 1, 3, 99, 100, 9999, 10000, 10001, 123456789, std.u64.MAX]
+    let bps_list: Vec<u64> = [0, 1, 250, 333, 500, 2500, 9999, 10000]
+
+    for a in amounts {
+        for b in bps_list {
+            let fee = platform_fee_bps(a, b)?
+            let payout = seller_payout_minor(a, b)?
+            assert fee + payout == a
+            assert fee <= a
+            assert payout <= a
+        }
+    }
+
+    assert platform_fee_bps(10000, 250)? == 250
+    assert seller_payout_minor(10000, 250)? == 9750
+    assert platform_fee_bps(10000, 0)? == 0
+    assert seller_payout_minor(10000, 0)? == 10000
+    assert platform_fee_bps(10000, 10000)? == 10000
+    assert seller_payout_minor(10000, 10000)? == 0
+
+    let bad_fee = try platform_fee_bps(1000, 10001)
+    assert bad_fee.is_err()
+    let bad_payout = try seller_payout_minor(1000, 10001)
+    assert bad_payout.is_err()
+}
+
+test "checked multiplication detects overflow" {
+    assert checked_mul_u64(0, std.u64.MAX)? == 0
+    assert checked_mul_u64(std.u64.MAX, 0)? == 0
+    assert checked_mul_u64(std.u64.MAX, 1)? == std.u64.MAX
+    assert checked_mul_u64(25000, 4)? == 100000
+
+    let ov = try checked_mul_u64(std.u64.MAX, 2)
+    assert ov.is_err()
+}
+
+test "listing validation and json round-trip" {
+    let cap = sample_capability_listing()
+    validate_listing(cap)?
+    assert listing_money(cap) == Money { amount_minor: 25000, currency: Currency.Usd }
+
+    let cap_dec = std.json.decode<Listing>(std.json.encode(cap))?
+    assert cap_dec == cap
+
+    let svc = sample_service_listing(Currency.Kes)
+    validate_listing(svc)?
+
+    let comp = Listing {
+        id: "cmp-001",
+        title: "Hetzner 16-Core Build Slot",
+        seller_id: "seller-ops",
+        kind: ListingKind.Compute,
+        capability_uri: "",
+        price_minor: 5000,
+        currency: Currency.Eur,
+        active: true,
+    }
+    validate_listing(comp)?
+
+    let hw = Listing {
+        id: "hw-001",
+        title: "COTS Aluminum Enclosure",
+        seller_id: "seller-mfg",
+        kind: ListingKind.Hardware,
+        capability_uri: "",
+        price_minor: 85000,
+        currency: Currency.Usd,
+        active: true,
+    }
+    validate_listing(hw)?
+
+    // Reject empty id
+    let bad_id = Listing {
+        id: "   ",
+        title: "Valid",
+        seller_id: "seller-1",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: 100,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try validate_listing(bad_id)).is_err()
+
+    // Reject empty title
+    let bad_title = Listing {
+        id: "id-1",
+        title: "",
+        seller_id: "seller-1",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: 100,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try validate_listing(bad_title)).is_err()
+
+    // Reject empty seller
+    let bad_seller = Listing {
+        id: "id-1",
+        title: "Valid",
+        seller_id: "  ",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: 100,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try validate_listing(bad_seller)).is_err()
+
+    // Reject zero price
+    let bad_price = Listing {
+        id: "id-1",
+        title: "Valid",
+        seller_id: "seller-1",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: 0,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try validate_listing(bad_price)).is_err()
+
+    // Reject Capability with invalid ce:// URIs
+    let bad_uris: Vec<str> = ["", "https://example.com", "ce://", "ce:///empty", "ce://bad host/path"]
+    for u in bad_uris {
+        let bad_cap = Listing {
+            id: "cap-bad",
+            title: "Bad Cap",
+            seller_id: "seller-1",
+            kind: ListingKind.Capability,
+            capability_uri: u.clone(),
+            price_minor: 500,
+            currency: Currency.Usd,
+            active: true,
+        }
+        assert (try validate_listing(bad_cap)).is_err()
+    }
+}
+
+test "full happy-path buy/sell escrow lifecycle" {
+    let listing = sample_capability_listing()
+    let o0 = create_order(listing, "buyer-carol", 3, 250, 1700000000)?
+    assert o0.state == OrderState.Created
+    assert o0.total_minor == 75000
+    assert o0.platform_fee_minor == 1875
+    assert o0.seller_payout_minor == 73125
+    assert o0.platform_fee_minor + o0.seller_payout_minor == o0.total_minor
+    assert o0.currency == Currency.Usd
+
+    let o1 = fund_order(o0, "mpesa-tx-998877", 1700000100)?
+    assert o1.state == OrderState.Funded
+    assert o1.payment_ref == "mpesa-tx-998877"
+
+    let o2 = mark_delivered(o1, "ce://receipts/delivery/001", 1700000200)?
+    assert o2.state == OrderState.Delivered
+    assert o2.delivery_proof_ref == "ce://receipts/delivery/001"
+
+    let o3 = release_payout(o2, "passkey-sig-leif-001", 1700000300)?
+    assert o3.state == OrderState.Released
+    assert o3.owner_sig_ref == "passkey-sig-leif-001"
+    assert o3.updated_at_s == 1700000300
+
+    let o3_dec = std.json.decode<EscrowOrder>(std.json.encode(o3))?
+    assert o3_dec == o3
+}
+
+test "escrow lifecycle works for KES and EUR currencies" {
+    let kes_listing = sample_service_listing(Currency.Kes)
+    let ko = create_order(kes_listing, "buyer-nairobi", 2, 300, 1000)?
+    assert ko.currency == Currency.Kes
+    assert ko.total_minor == 300000
+    assert ko.platform_fee_minor + ko.seller_payout_minor == 300000
+
+    let eur_listing = sample_service_listing(Currency.Eur)
+    let eo = create_order(eur_listing, "buyer-stockholm", 1, 500, 2000)?
+    assert eo.currency == Currency.Eur
+    assert eo.total_minor == 150000
+    assert eo.platform_fee_minor + eo.seller_payout_minor == 150000
+}
+
+test "dispute, refund, and cancel lifecycles" {
+    let listing = sample_capability_listing()
+
+    // Created -> Cancelled
+    let c0 = create_order(listing, "buyer-1", 1, 250, 100)?
+    let c1 = cancel_order(c0, 110)?
+    assert c1.state == OrderState.Cancelled
+    assert (try fund_order(c1, "pay-1", 120)).is_err()
+
+    // Funded -> Refunded directly with owner signature
+    let r0 = create_order(listing, "buyer-2", 1, 250, 200)?
+    let r1 = fund_order(r0, "pay-2", 210)?
+    let r2 = refund_order(r1, "passkey-sig-refund-1", 220)?
+    assert r2.state == OrderState.Refunded
+    assert r2.owner_sig_ref == "passkey-sig-refund-1"
+
+    // Funded -> Disputed -> Refunded
+    let d0 = create_order(listing, "buyer-3", 1, 250, 300)?
+    let d1 = fund_order(d0, "pay-3", 310)?
+    let d2 = open_dispute(d1, "seller unresponsive", 320)?
+    assert d2.state == OrderState.Disputed
+    assert d2.dispute_reason == "seller unresponsive"
+    let d3 = refund_order(d2, "passkey-sig-refund-2", 330)?
+    assert d3.state == OrderState.Refunded
+
+    // Delivered -> Disputed -> Refunded
+    let e0 = create_order(listing, "buyer-4", 1, 250, 400)?
+    let e1 = fund_order(e0, "pay-4", 410)?
+    let e2 = mark_delivered(e1, "proof-4", 420)?
+    let e3 = open_dispute(e2, "proof invalid", 430)?
+    assert e3.state == OrderState.Disputed
+    let e4 = refund_order(e3, "passkey-sig-refund-3", 440)?
+    assert e4.state == OrderState.Refunded
+}
+
+test "reject self-buy, inactive listing, zero qty, and overflow" {
+    let listing = sample_capability_listing()
+
+    // Self-buy rejected
+    let self_buy = try create_order(listing, "seller-alice", 1, 250, 100)
+    assert self_buy.is_err()
+
+    // Empty buyer rejected
+    let empty_buyer = try create_order(listing, "   ", 1, 250, 100)
+    assert empty_buyer.is_err()
+
+    // Zero qty rejected
+    let zero_qty = try create_order(listing, "buyer-carol", 0, 250, 100)
+    assert zero_qty.is_err()
+
+    // Fee bps > 10000 rejected
+    let bad_bps = try create_order(listing, "buyer-carol", 1, 10001, 100)
+    assert bad_bps.is_err()
+
+    // Inactive listing rejected
+    let inactive = Listing {
+        id: "cap-002",
+        title: "Paused Capability",
+        seller_id: "seller-alice",
+        kind: ListingKind.Capability,
+        capability_uri: "ce://market/caps/paused",
+        price_minor: 5000,
+        currency: Currency.Usd,
+        active: false,
+    }
+    assert (try create_order(inactive, "buyer-carol", 1, 250, 100)).is_err()
+
+    // Overflow price * qty rejected
+    let huge = Listing {
+        id: "cap-huge",
+        title: "Huge Price",
+        seller_id: "seller-alice",
+        kind: ListingKind.Service,
+        capability_uri: "",
+        price_minor: std.u64.MAX,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try create_order(huge, "buyer-carol", 2, 250, 100)).is_err()
+}
+
+test "reject invalid state transitions and missing signatures or refs" {
+    let listing = sample_capability_listing()
+    let created = create_order(listing, "buyer-carol", 1, 250, 100)?
+
+    // From Created: cannot deliver, release, dispute, or refund
+    assert (try mark_delivered(created, "proof", 101)).is_err()
+    assert (try release_payout(created, "sig", 101)).is_err()
+    assert (try open_dispute(created, "reason", 101)).is_err()
+    assert (try refund_order(created, "sig", 101)).is_err()
+
+    // Fund requires non-empty payment_ref
+    assert (try fund_order(created, "", 101)).is_err()
+    assert (try fund_order(created, "   ", 101)).is_err()
+
+    let funded = fund_order(created, "pay-ref-1", 102)?
+
+    // From Funded: cannot fund again, release directly, or cancel
+    assert (try fund_order(funded, "pay-ref-2", 103)).is_err()
+    assert (try release_payout(funded, "sig", 103)).is_err()
+    assert (try cancel_order(funded, 103)).is_err()
+
+    // Deliver requires non-empty proof_ref
+    assert (try mark_delivered(funded, "", 103)).is_err()
+    assert (try mark_delivered(funded, "  ", 103)).is_err()
+
+    // Dispute requires non-empty reason
+    assert (try open_dispute(funded, "", 103)).is_err()
+    assert (try open_dispute(funded, "   ", 103)).is_err()
+
+    // Refund requires non-empty owner_sig_ref
+    assert (try refund_order(funded, "", 103)).is_err()
+    assert (try refund_order(funded, "   ", 103)).is_err()
+
+    let delivered = mark_delivered(funded, "proof-1", 104)?
+
+    // From Delivered: cannot fund, deliver again, refund directly without dispute, or cancel
+    assert (try fund_order(delivered, "pay-2", 105)).is_err()
+    assert (try mark_delivered(delivered, "proof-2", 105)).is_err()
+    assert (try refund_order(delivered, "sig", 105)).is_err()
+    assert (try cancel_order(delivered, 105)).is_err()
+
+    // Release requires non-empty explicit owner_sig_ref (personal-signature lock)
+    assert (try release_payout(delivered, "", 105)).is_err()
+    assert (try release_payout(delivered, "   ", 105)).is_err()
+
+    let released = release_payout(delivered, "passkey-sig-owner", 106)?
+
+    // From Released: terminal state, all further transitions rejected
+    assert (try fund_order(released, "p", 107)).is_err()
+    assert (try mark_delivered(released, "p", 107)).is_err()
+    assert (try release_payout(released, "s", 107)).is_err()
+    assert (try open_dispute(released, "r", 107)).is_err()
+    assert (try refund_order(released, "s", 107)).is_err()
+    assert (try cancel_order(released, 107)).is_err()
+
+    // Disputed: cannot deliver or release, refund still requires owner_sig_ref
+    let disputed = open_dispute(delivered, "mismatch", 108)?
+    assert (try mark_delivered(disputed, "p", 109)).is_err()
+    assert (try release_payout(disputed, "sig", 109)).is_err()
+    assert (try refund_order(disputed, "", 109)).is_err()
+    let refunded = refund_order(disputed, "passkey-sig-owner", 110)?
+
+    // From Refunded: terminal state
+    assert (try release_payout(refunded, "sig", 111)).is_err()
+    assert (try open_dispute(refunded, "again", 111)).is_err()
+}

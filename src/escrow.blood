@@ -1,0 +1,293 @@
+namespace ce_market_commerce
+
+@derive(Copy, Eq, std.Json)
+pub enum OrderState {
+    Created,
+    Funded,
+    Delivered,
+    Released,
+    Disputed,
+    Refunded,
+    Cancelled,
+}
+
+@derive(Eq, std.Json)
+pub struct EscrowOrder {
+    pub id: str,
+    pub listing_id: str,
+    pub seller_id: str,
+    pub buyer_id: str,
+    pub currency: Currency,
+    pub unit_price_minor: u64,
+    pub qty: u64,
+    pub total_minor: u64,
+    pub fee_bps: u64,
+    pub platform_fee_minor: u64,
+    pub seller_payout_minor: u64,
+    pub state: OrderState,
+    pub payment_ref: str,
+    pub delivery_proof_ref: str,
+    pub owner_sig_ref: str,
+    pub dispute_reason: str,
+    pub created_at_s: u64,
+    pub updated_at_s: u64,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum EscrowError {
+    InvalidListing,
+    InactiveListing,
+    EmptyBuyer,
+    SelfBuyNotAllowed,
+    ZeroQuantity,
+    InvalidFeeBps,
+    AmountOverflow,
+    InvalidStateTransition,
+    EmptyPaymentRef,
+    EmptyProofRef,
+    MissingOwnerSignature,
+    EmptyDisputeReason,
+}
+
+/// Create a new fail-closed escrow order in `OrderState.Created`.
+pub fn create_order(
+    listing: Listing,
+    buyer_id: str,
+    qty: u64,
+    fee_bps: u64,
+    now_s: u64,
+) -> EscrowOrder fails { EscrowError } {
+    validate_listing(listing) catch {
+        ListingError.EmptyId => fail .InvalidListing,
+        ListingError.EmptyTitle => fail .InvalidListing,
+        ListingError.EmptySeller => fail .InvalidListing,
+        ListingError.ZeroPrice => fail .InvalidListing,
+        ListingError.InvalidCapabilityUri => fail .InvalidListing,
+    }
+    if !listing.active {
+        fail .InactiveListing
+    }
+    if buyer_id.trim().is_empty() {
+        fail .EmptyBuyer
+    }
+    if buyer_id == listing.seller_id {
+        fail .SelfBuyNotAllowed
+    }
+    if qty == 0 {
+        fail .ZeroQuantity
+    }
+    let total = checked_mul_u64(listing.price_minor, qty) catch {
+        MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
+    }
+    let fee = platform_fee_bps(total, fee_bps) catch {
+        MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
+        MoneyError.Overflow => fail .AmountOverflow,
+    }
+    let payout = seller_payout_minor(total, fee_bps) catch {
+        MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
+        MoneyError.Overflow => fail .AmountOverflow,
+    }
+    let order_id = "ord-${listing.id}-${buyer_id}-${now_s}"
+    EscrowOrder {
+        id: order_id,
+        listing_id: listing.id.clone(),
+        seller_id: listing.seller_id.clone(),
+        buyer_id: buyer_id.clone(),
+        currency: listing.currency,
+        unit_price_minor: listing.price_minor,
+        qty: qty,
+        total_minor: total,
+        fee_bps: fee_bps,
+        platform_fee_minor: fee,
+        seller_payout_minor: payout,
+        state: OrderState.Created,
+        payment_ref: "",
+        delivery_proof_ref: "",
+        owner_sig_ref: "",
+        dispute_reason: "",
+        created_at_s: now_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Fund a `Created` order with a non-empty payment reference.
+pub fn fund_order(order: EscrowOrder, payment_ref: str, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    if !(order.state is OrderState.Created) {
+        fail .InvalidStateTransition
+    }
+    if payment_ref.trim().is_empty() {
+        fail .EmptyPaymentRef
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Funded,
+        payment_ref: payment_ref.clone(),
+        delivery_proof_ref: order.delivery_proof_ref.clone(),
+        owner_sig_ref: order.owner_sig_ref.clone(),
+        dispute_reason: order.dispute_reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Mark a `Funded` order as `Delivered` with a non-empty delivery proof reference.
+pub fn mark_delivered(order: EscrowOrder, proof_ref: str, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    if !(order.state is OrderState.Funded) {
+        fail .InvalidStateTransition
+    }
+    if proof_ref.trim().is_empty() {
+        fail .EmptyProofRef
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Delivered,
+        payment_ref: order.payment_ref.clone(),
+        delivery_proof_ref: proof_ref.clone(),
+        owner_sig_ref: order.owner_sig_ref.clone(),
+        dispute_reason: order.dispute_reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Release payout for a `Delivered` order.
+/// Enforces personal-signature lock by requiring a non-empty explicit `owner_sig_ref`.
+pub fn release_payout(order: EscrowOrder, owner_sig_ref: str, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    if !(order.state is OrderState.Delivered) {
+        fail .InvalidStateTransition
+    }
+    if owner_sig_ref.trim().is_empty() {
+        fail .MissingOwnerSignature
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Released,
+        payment_ref: order.payment_ref.clone(),
+        delivery_proof_ref: order.delivery_proof_ref.clone(),
+        owner_sig_ref: owner_sig_ref.clone(),
+        dispute_reason: order.dispute_reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Open a dispute on a `Funded` or `Delivered` order with a non-empty reason.
+pub fn open_dispute(order: EscrowOrder, reason: str, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    let allowed = (order.state is OrderState.Funded) || (order.state is OrderState.Delivered)
+    if !allowed {
+        fail .InvalidStateTransition
+    }
+    if reason.trim().is_empty() {
+        fail .EmptyDisputeReason
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Disputed,
+        payment_ref: order.payment_ref.clone(),
+        delivery_proof_ref: order.delivery_proof_ref.clone(),
+        owner_sig_ref: order.owner_sig_ref.clone(),
+        dispute_reason: reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Refund a `Funded` or `Disputed` order.
+/// Enforces personal-signature lock by requiring a non-empty explicit `owner_sig_ref`.
+pub fn refund_order(order: EscrowOrder, owner_sig_ref: str, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    let allowed = (order.state is OrderState.Funded) || (order.state is OrderState.Disputed)
+    if !allowed {
+        fail .InvalidStateTransition
+    }
+    if owner_sig_ref.trim().is_empty() {
+        fail .MissingOwnerSignature
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Refunded,
+        payment_ref: order.payment_ref.clone(),
+        delivery_proof_ref: order.delivery_proof_ref.clone(),
+        owner_sig_ref: owner_sig_ref.clone(),
+        dispute_reason: order.dispute_reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Cancel an unfunded `Created` order.
+pub fn cancel_order(order: EscrowOrder, now_s: u64) -> EscrowOrder fails { EscrowError } {
+    if !(order.state is OrderState.Created) {
+        fail .InvalidStateTransition
+    }
+    EscrowOrder {
+        id: order.id.clone(),
+        listing_id: order.listing_id.clone(),
+        seller_id: order.seller_id.clone(),
+        buyer_id: order.buyer_id.clone(),
+        currency: order.currency,
+        unit_price_minor: order.unit_price_minor,
+        qty: order.qty,
+        total_minor: order.total_minor,
+        fee_bps: order.fee_bps,
+        platform_fee_minor: order.platform_fee_minor,
+        seller_payout_minor: order.seller_payout_minor,
+        state: OrderState.Cancelled,
+        payment_ref: order.payment_ref.clone(),
+        delivery_proof_ref: order.delivery_proof_ref.clone(),
+        owner_sig_ref: order.owner_sig_ref.clone(),
+        dispute_reason: order.dispute_reason.clone(),
+        created_at_s: order.created_at_s,
+        updated_at_s: now_s,
+    }
+}

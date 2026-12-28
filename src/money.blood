@@ -1,0 +1,52 @@
+namespace ce_market_commerce
+
+pub const MAX_FEE_BPS: u64 = 10000
+
+@derive(Copy, Eq, std.Json)
+pub enum Currency {
+    Usd,
+    Kes,
+    Eur,
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Money {
+    pub amount_minor: u64,
+    pub currency: Currency,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum MoneyError {
+    InvalidFeeBps,
+    Overflow,
+}
+
+/// Checked integer multiplication for u64 minor units.
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { MoneyError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .Overflow
+    }
+    a * b
+}
+
+/// Checked integer platform fee in minor units from basis points (0..=10000).
+/// Uses exact quotient/remainder decomposition so intermediate products never overflow u64.
+pub fn platform_fee_bps(amount_minor: u64, fee_bps: u64) -> u64 fails { MoneyError } {
+    if fee_bps > MAX_FEE_BPS {
+        fail .InvalidFeeBps
+    }
+    let q = amount_minor / MAX_FEE_BPS
+    let r = amount_minor % MAX_FEE_BPS
+    (q * fee_bps) + ((r * fee_bps) / MAX_FEE_BPS)
+}
+
+/// Checked integer seller payout in minor units such that
+/// `platform_fee_bps(amount_minor, fee_bps) + seller_payout_minor(amount_minor, fee_bps) == amount_minor`
+/// always holds with zero overflow.
+pub fn seller_payout_minor(amount_minor: u64, fee_bps: u64) -> u64 fails { MoneyError } {
+    let fee = platform_fee_bps(amount_minor, fee_bps)?
+    amount_minor - fee
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "ce_market_commerce"
+    version: "0.1.0"
+    caps: []
+}
