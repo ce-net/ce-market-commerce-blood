@@ -1,0 +1,93 @@
+namespace ce_market_commerce
+
+// Fast case-insensitive marketplace listing search and currency filtering.
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(to_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn clone_listing(l: Listing) -> Listing {
+    Listing {
+        id: l.id.clone(),
+        title: l.title.clone(),
+        seller_id: l.seller_id.clone(),
+        kind: l.kind,
+        capability_uri: l.capability_uri.clone(),
+        price_minor: l.price_minor,
+        currency: l.currency,
+        active: l.active,
+    }
+}
+
+priv fn listing_matches_query(l: Listing, q_low: str) -> bool {
+    if q_low.is_empty() {
+        return true
+    }
+    if ascii_lower(l.title).contains(q_low) {
+        return true
+    }
+    if ascii_lower(l.seller_id).contains(q_low) {
+        return true
+    }
+    if ascii_lower(l.capability_uri).contains(q_low) {
+        return true
+    }
+    ascii_lower(l.id).contains(q_low)
+}
+
+/// Case-insensitive substring search over `title`, `seller_id`, `capability_uri` (`ce_uri`), and `id`.
+/// When `only_active` is true, inactive listings are excluded.
+/// Results are sorted by lowest `price_minor` first (tie-broken by `id`).
+pub fn search_listings(listings: [Listing], query: str, only_active: bool) -> Vec<Listing> {
+    let q_low: str = ascii_lower(query.trim())
+    let out: Vec<Listing> = []
+    let i: u64 = 0u64
+    while i < listings.len() {
+        let item: view Listing = listings[i]
+        if (!only_active || item.active) && listing_matches_query(item, q_low) {
+            out.push(clone_listing(item))
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a.price_minor < b.price_minor {
+            Ordering.Less
+        } else if a.price_minor > b.price_minor {
+            Ordering.Greater
+        } else if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+/// Filter listings to those priced in the given currency, preserving input order.
+pub fn filter_by_currency(listings: [Listing], cur: Currency) -> Vec<Listing> {
+    let out: Vec<Listing> = []
+    let i: u64 = 0u64
+    while i < listings.len() {
+        let item: view Listing = listings[i]
+        if item.currency == cur {
+            out.push(clone_listing(item))
+        }
+        i += 1u64
+    }
+    out
+}

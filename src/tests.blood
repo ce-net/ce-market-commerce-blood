@@ -369,3 +369,128 @@ test "reject invalid state transitions and missing signatures or refs" {
     assert (try release_payout(refunded, "sig", 111)).is_err()
     assert (try open_dispute(refunded, "again", 111)).is_err()
 }
+
+test "search_listings filters active-only, matches case-insensitively across fields, and sorts by lowest price" {
+    let catalog: [Listing; 5] = [
+        Listing {
+            id: "svc-pcb-pro",
+            title: "PCB Autorouting & DRC Audit",
+            seller_id: "seller-bob",
+            kind: ListingKind.Service,
+            capability_uri: "",
+            price_minor: 150000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "cap-relay-fast",
+            title: "Post-Quantum Mesh Relay Access",
+            seller_id: "seller-alice",
+            kind: ListingKind.Capability,
+            capability_uri: "ce://market/caps/pq-relay",
+            price_minor: 25000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "cap-relay-paused",
+            title: "Paused PQ Relay Tier",
+            seller_id: "seller-alice",
+            kind: ListingKind.Capability,
+            capability_uri: "ce://market/caps/pq-relay-paused",
+            price_minor: 5000,
+            currency: Currency.Usd,
+            active: false,
+        },
+        Listing {
+            id: "svc-pcb-mini",
+            title: "Quick PCB Review Service",
+            seller_id: "seller-carol",
+            kind: ListingKind.Service,
+            capability_uri: "",
+            price_minor: 45000,
+            currency: Currency.Eur,
+            active: true,
+        },
+        Listing {
+            id: "cmp-hetzner-16",
+            title: "Hetzner 16-Core Build Slot",
+            seller_id: "seller-ops",
+            kind: ListingKind.Compute,
+            capability_uri: "ce://compute/hetzner-16",
+            price_minor: 12000,
+            currency: Currency.Kes,
+            active: true,
+        },
+    ]
+
+    // Case-insensitive title/service search, active only, sorted lowest price first
+    let pcb_hits = search_listings(catalog, "  pCb ", true)
+    assert pcb_hits.len() == 2
+    assert pcb_hits[0].id == "svc-pcb-mini"
+    assert pcb_hits[0].price_minor == 45000
+    assert pcb_hits[1].id == "svc-pcb-pro"
+    assert pcb_hits[1].price_minor == 150000
+
+    // Case-insensitive capability_uri match, active-only excludes paused listing
+    let relay_active = search_listings(catalog, "CE://MARKET/CAPS/PQ-RELAY", true)
+    assert relay_active.len() == 1
+    assert relay_active[0].id == "cap-relay-fast"
+
+    // Including inactive listings returns paused cheaper one first
+    let relay_all = search_listings(catalog, "pq-relay", false)
+    assert relay_all.len() == 2
+    assert relay_all[0].id == "cap-relay-paused"
+    assert relay_all[0].price_minor == 5000
+    assert relay_all[1].id == "cap-relay-fast"
+    assert relay_all[1].price_minor == 25000
+
+    // Match by seller_id (case-insensitive)
+    let alice_active = search_listings(catalog, "SELLER-ALICE", true)
+    assert alice_active.len() == 1
+    assert alice_active[0].id == "cap-relay-fast"
+
+    // Match by id (case-insensitive)
+    let id_hit = search_listings(catalog, "CMP-HETZNER-16", true)
+    assert id_hit.len() == 1
+    assert id_hit[0].id == "cmp-hetzner-16"
+
+    // Empty query returns all active listings sorted by lowest price_minor
+    let all_active = search_listings(catalog, "", true)
+    assert all_active.len() == 4
+    assert all_active[0].id == "cmp-hetzner-16"
+    assert all_active[1].id == "cap-relay-fast"
+    assert all_active[2].id == "svc-pcb-mini"
+    assert all_active[3].id == "svc-pcb-pro"
+}
+
+test "filter_by_currency returns only matching currency listings" {
+    let catalog: [Listing; 4] = [
+        sample_capability_listing(),
+        sample_service_listing(Currency.Kes),
+        sample_service_listing(Currency.Eur),
+        Listing {
+            id: "hw-usd-2",
+            title: "COTS Enclosure",
+            seller_id: "seller-mfg",
+            kind: ListingKind.Hardware,
+            capability_uri: "",
+            price_minor: 85000,
+            currency: Currency.Usd,
+            active: true,
+        },
+    ]
+
+    let usd = filter_by_currency(catalog, Currency.Usd)
+    assert usd.len() == 2
+    assert usd[0].id == "cap-001"
+    assert usd[1].id == "hw-usd-2"
+
+    let kes = filter_by_currency(catalog, Currency.Kes)
+    assert kes.len() == 1
+    assert kes[0].currency == Currency.Kes
+
+    let eur = filter_by_currency(catalog, Currency.Eur)
+    assert eur.len() == 1
+    assert eur[0].currency == Currency.Eur
+}
