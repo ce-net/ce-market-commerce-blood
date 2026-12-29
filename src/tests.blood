@@ -738,3 +738,56 @@ test "security audit: strict ce:// URI validation, case/whitespace self-buy bypa
     }
     assert match_compute_offer(offers, upper_self_req, 250).is_none()
 }
+
+test "P09-01: checked u64 and Money add/sub/mul overflow, underflow, and currency mismatch fail closed" {
+    // u64 checked add: boundary + overflow
+    assert checked_add_u64(0, 0)? == 0
+    assert checked_add_u64(std.u64.MAX, 0)? == std.u64.MAX
+    assert checked_add_u64(std.u64.MAX - 1, 1)? == std.u64.MAX
+    assert (try checked_add_u64(std.u64.MAX, 1)) == .Err(MoneyError.Overflow)
+    assert (try checked_add_u64(std.u64.MAX / 2 + 1, std.u64.MAX / 2 + 1)) == .Err(MoneyError.Overflow)
+
+    // u64 checked sub: boundary + underflow
+    assert checked_sub_u64(0, 0)? == 0
+    assert checked_sub_u64(std.u64.MAX, std.u64.MAX)? == 0
+    assert checked_sub_u64(1000, 250)? == 750
+    assert (try checked_sub_u64(0, 1)) == .Err(MoneyError.Underflow)
+    assert (try checked_sub_u64(99, 100)) == .Err(MoneyError.Underflow)
+
+    // u64 checked mul: boundary + overflow
+    assert checked_mul_u64(0, std.u64.MAX)? == 0
+    assert checked_mul_u64(std.u64.MAX, 1)? == std.u64.MAX
+    assert (try checked_mul_u64(std.u64.MAX, 2)) == .Err(MoneyError.Overflow)
+    assert (try checked_mul_u64(4294967296, 4294967296)) == .Err(MoneyError.Overflow)
+
+    // Invalid bps fails closed
+    assert (try platform_fee_bps(10000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+    assert (try seller_payout_minor(10000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+
+    // Same-currency Money add/sub/mul across USD, KES, EUR
+    let currencies: [Currency; 3] = [Currency.Usd, Currency.Kes, Currency.Eur]
+    for c in currencies {
+        let a = Money { amount_minor: 15000, currency: c }
+        let b = Money { amount_minor: 4500, currency: c }
+        assert checked_add_money(a, b)? == Money { amount_minor: 19500, currency: c }
+        assert checked_sub_money(a, b)? == Money { amount_minor: 10500, currency: c }
+        assert checked_mul_money(b, 3)? == Money { amount_minor: 13500, currency: c }
+        assert (try checked_add_money(Money { amount_minor: std.u64.MAX, currency: c }, Money { amount_minor: 1, currency: c })) == .Err(MoneyError.Overflow)
+        assert (try checked_sub_money(b, a)) == .Err(MoneyError.Underflow)
+        assert (try checked_mul_money(Money { amount_minor: std.u64.MAX, currency: c }, 2)) == .Err(MoneyError.Overflow)
+    }
+
+    // Cross-currency arithmetic MUST fail closed with CurrencyMismatch (all 6 ordered pairs)
+    let usd = Money { amount_minor: 1000, currency: Currency.Usd }
+    let kes = Money { amount_minor: 1000, currency: Currency.Kes }
+    let eur = Money { amount_minor: 1000, currency: Currency.Eur }
+    assert (try checked_add_money(usd, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(kes, usd)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(usd, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(eur, usd)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(kes, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(eur, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(usd, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(kes, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(eur, usd)) == .Err(MoneyError.CurrencyMismatch)
+}

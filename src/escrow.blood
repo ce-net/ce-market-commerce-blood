@@ -88,15 +88,21 @@ pub fn create_order(
     }
     let total = checked_mul_u64(listing.price_minor, qty) catch {
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .AmountOverflow,
         MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
     }
     let fee = platform_fee_bps(total, fee_bps) catch {
         MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .AmountOverflow,
     }
     let payout = seller_payout_minor(total, fee_bps) catch {
         MoneyError.InvalidFeeBps => fail .InvalidFeeBps,
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .AmountOverflow,
     }
     let order_id = "ord-${listing.id}-${buyer_id}-${now_s}"
     EscrowOrder {
