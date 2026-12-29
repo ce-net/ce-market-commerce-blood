@@ -791,3 +791,31 @@ test "P09-01: checked u64 and Money add/sub/mul overflow, underflow, and currenc
     assert (try checked_sub_money(kes, eur)) == .Err(MoneyError.CurrencyMismatch)
     assert (try checked_sub_money(eur, usd)) == .Err(MoneyError.CurrencyMismatch)
 }
+
+test "P09-17: B2B bundle pricing tiers apply best discount without overflow and fail closed" {
+    let listing = sample_service_listing(Currency.Eur) // 150000 minor EUR
+    let tiers: [BundleTier; 3] = [
+        BundleTier { min_qty: 5, discount_bps: 500 },   // 5% off at 5+
+        BundleTier { min_qty: 10, discount_bps: 1200 }, // 12% off at 10+
+        BundleTier { min_qty: 25, discount_bps: 2000 }, // 20% off at 25+
+    ]
+
+    // Qty 1: no tier matched -> full price
+    assert bundle_total_money(listing, 1, tiers)? == Money { amount_minor: 150000, currency: Currency.Eur }
+    // Qty 5: 5% off 750000 -> 712500
+    assert bundle_total_money(listing, 5, tiers)? == Money { amount_minor: 712500, currency: Currency.Eur }
+    // Qty 10: 12% off 1500000 -> 1320000
+    assert bundle_total_money(listing, 10, tiers)? == Money { amount_minor: 1320000, currency: Currency.Eur }
+    // Qty 25: 20% off 3750000 -> 3000000
+    assert bundle_total_money(listing, 25, tiers)? == Money { amount_minor: 3000000, currency: Currency.Eur }
+    // Unit price helper: 10% off 25000 -> 22500
+    assert bundle_unit_price_minor(25000, 1000)? == 22500
+
+    // Invalid discount_bps (>10000) fails closed
+    let bad_tiers: [BundleTier; 1] = [BundleTier { min_qty: 1, discount_bps: 10001 }]
+    assert (try bundle_total_money(listing, 5, bad_tiers)) == .Err(MoneyError.InvalidFeeBps)
+    assert (try bundle_unit_price_minor(25000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+
+    // Overflow on qty * unit price fails closed
+    assert (try bundle_total_money(listing, std.u64.MAX, tiers)) == .Err(MoneyError.Overflow)
+}
