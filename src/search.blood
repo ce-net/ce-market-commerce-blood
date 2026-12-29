@@ -1,6 +1,6 @@
 namespace ce_market_commerce
 
-// Fast case-insensitive marketplace listing search and currency filtering.
+// Fast case-insensitive marketplace listing search and currency/kind filtering.
 
 priv fn to_ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -85,6 +85,20 @@ pub fn filter_by_currency(listings: [Listing], cur: Currency) -> Vec<Listing> {
     while i < listings.len() {
         let item: view Listing = listings[i]
         if item.currency == cur {
+            out.push(clone_listing(item))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Filter listings to those matching a specific `ListingKind`, preserving input order.
+pub fn filter_by_kind(listings: [Listing], kind: ListingKind) -> Vec<Listing> {
+    let out: Vec<Listing> = []
+    let i: u64 = 0u64
+    while i < listings.len() {
+        let item: view Listing = listings[i]
+        if item.kind == kind {
             out.push(clone_listing(item))
         }
         i += 1u64
