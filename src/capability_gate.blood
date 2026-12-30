@@ -1,0 +1,1020 @@
+namespace ce_market_commerce
+
+// Pure transitions over authenticated inputs. The host verifies identity, Pay proof
+// and issuance, supplies current policy, time, balances and tombstones, and commits
+// each transition atomically. An unkeyed certificate digest alone proves no issuer.
+
+pub const CAP_GATE_PROTOCOL_VERSION: str = "CE-GATED-INTERNET-1.0"
+pub const CAP_GATE_MAX_DELEGATION_HOPS: u8 = 5u8
+pub const CAP_GATE_APPROVE_URI: str = "ce://approve"
+pub const CAP_GATE_MARKET_BUY_PREFIX: str = "ce://market/buy/"
+pub const CAP_GATE_BPS_DENOM: i64 = 10000
+
+pub const CAP_STATUS_ALLOW: u32 = 200
+pub const CAP_STATUS_BAD_REQUEST: u32 = 400
+pub const CAP_STATUS_PAYMENT_REQUIRED: u32 = 402
+pub const CAP_STATUS_FORBIDDEN: u32 = 403
+pub const CAP_STATUS_REVOKED: u32 = 410
+pub const CAP_STATUS_QUOTA_EXHAUSTED: u32 = 429
+
+@derive(Copy, Eq, std.Json)
+pub enum PricingModel {
+    PerCall,
+    CallPack,
+    Subscription,
+    ComputeMetered,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SlaTier {
+    Community,
+    Standard,
+    Pro,
+    Enterprise,
+}
+
+@derive(Eq, std.Json)
+pub struct BuyOfferEnvelope {
+    pub status_code: u32,
+    pub error_code: str,
+    pub protocol: str,
+    pub target_uri: str,
+    pub requested_op: str,
+    pub market_listing_id: str,
+    pub buy_uri: str,
+    pub price_minor: i64,
+    pub currency: RealMoneyCurrency,
+    pub pricing_model: PricingModel,
+    pub seller_did: str,
+    pub included_calls: u64,
+    pub ttl_ms: u64,
+    pub sla_tier: SlaTier,
+    pub scope: CeScope,
+    pub approve_uri: str,
+}
+
+@derive(Eq, std.Json)
+pub struct CapabilityListingPolicy {
+    pub slug: str,
+    pub target_base_uri: str,
+    pub market_listing_id: str,
+    pub seller_did: str,
+    pub required_scope: CeScope,
+    pub price_minor: i64,
+    pub currency: RealMoneyCurrency,
+    pub pricing_model: PricingModel,
+    pub included_calls: u64,
+    pub ttl_ms: u64,
+    pub sla_tier: SlaTier,
+    pub default_allowed_ops: Vec<str>,
+    pub autonomous_spend_cap_minor: i64,
+}
+
+@derive(Eq, std.Json)
+pub struct PurchasedCapabilityGrant {
+    pub grant_id: str,
+    pub root_grant_id: str,
+    pub parent_grant_id: Option<str>,
+    pub ancestor_chain: Vec<str>,
+    pub receipt_cid: str,
+    pub buyer_did: str,
+    pub issuer_did: str,
+    pub seller_did: str,
+    pub target_uri: str,
+    pub scope: CeScope,
+    pub allowed_ops: Vec<str>,
+    pub max_calls: u64,
+    pub remaining_calls: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub delegation_depth: u8,
+    pub max_delegation_hops: u8,
+    pub revoked: bool,
+    pub grant_digest_hex: str,
+}
+
+@derive(Eq, std.Json)
+pub struct RevocationTombstone {
+    pub grant_id: str,
+    pub revoked_by_did: str,
+    pub reason: str,
+    pub revoked_at_ms: u64,
+    pub tombstone_cid: str,
+}
+
+@derive(Eq, std.Json)
+pub enum CapabilityGateError {
+    InvalidUri,
+    SecretOrLoopbackRejected,
+    InvalidDid,
+    InvalidInput,
+    InvalidPolicy,
+    CapabilityPaymentRequired { offer: BuyOfferEnvelope },
+    PasskeyRequired { approve_uri: str },
+    InvalidGrantSignature,
+    CallerMismatch,
+    TargetMismatch,
+    ExpiredGrant,
+    CapabilityRevoked { revoked_grant_id: str },
+    EscalationDenied,
+    QuotaExhausted,
+    SelfPurchaseRejected,
+    ArithmeticOverflow,
+    InvalidSplitBps,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum GatedCallDecisionKind {
+    Allow,
+    PaymentRequired,
+    Denied,
+}
+
+@derive(Eq, std.Json)
+pub struct GatedCallRequest {
+    pub caller_did: str,
+    pub target_uri: str,
+    pub requested_op: str,
+    pub requested_scope: CeScope,
+    pub requested_calls: u64,
+    pub now_ms: u64,
+    pub grant: Option<PurchasedCapabilityGrant>,
+    pub parent_grant: Option<PurchasedCapabilityGrant>,
+}
+
+@derive(Eq, std.Json)
+pub struct GatedCallDecision {
+    pub allowed: bool,
+    pub status_code: u32,
+    pub decision_kind: GatedCallDecisionKind,
+    pub grant_id: Option<str>,
+    pub remaining_calls_after: u64,
+    pub buy_offer: Option<BuyOfferEnvelope>,
+    pub error: Option<CapabilityGateError>,
+    pub audit_cid: str,
+}
+
+@derive(Eq, std.Json)
+pub struct PurchaseCapabilityRequest {
+    pub purchase_id: str,
+    pub buyer_did: str,
+    pub policy: CapabilityListingPolicy,
+    pub requested_ops: Vec<str>,
+    pub requested_scope: CeScope,
+    pub quantity_packs: i64,
+    pub max_delegation_hops: u8,
+    pub requires_escrow_release: bool,
+    pub owner_sig_ref: Option<str>,
+    pub now_ms: u64,
+}
+
+@derive(Eq, std.Json)
+pub struct PurchaseMintResult {
+    pub grant: PurchasedCapabilityGrant,
+    pub receipt_cid: str,
+    pub total_minor: i64,
+    pub currency: RealMoneyCurrency,
+    pub passkey_verified: bool,
+    pub approve_uri: str,
+}
+
+@derive(Eq, std.Json)
+pub struct DelegateGrantRequest {
+    pub parent_grant: PurchasedCapabilityGrant,
+    pub delegatee_did: str,
+    pub delegated_ops: Vec<str>,
+    pub delegated_scope: CeScope,
+    pub delegated_calls: u64,
+    pub delegated_expires_at_ms: u64,
+    pub requested_child_max_hops: Option<u8>,
+    pub now_ms: u64,
+}
+
+@derive(Eq, std.Json)
+pub struct DelegationResult {
+    pub updated_parent: PurchasedCapabilityGrant,
+    pub child_grant: PurchasedCapabilityGrant,
+}
+
+@derive(Eq, std.Json)
+pub struct MeterCallRequest {
+    pub grant: PurchasedCapabilityGrant,
+    pub caller_did: str,
+    pub target_uri: str,
+    pub requested_op: str,
+    pub requested_scope: CeScope,
+    pub call_units: u64,
+    pub now_ms: u64,
+    pub policy: CapabilityListingPolicy,
+    pub revocations: Vec<RevocationTombstone>,
+    pub parent_grant: Option<PurchasedCapabilityGrant>,
+}
+
+@derive(Eq, std.Json)
+pub struct MeteredCallReceipt {
+    pub updated_grant: PurchasedCapabilityGrant,
+    pub calls_consumed: u64,
+    pub remaining_calls: u64,
+    pub call_receipt_cid: str,
+    pub metered_at_ms: u64,
+}
+
+@derive(Eq, std.Json)
+pub struct RevokeGrantRequest {
+    pub grant_id: str,
+    pub revoked_by_did: str,
+    pub reason: str,
+    pub revoked_at_ms: u64,
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct MeteredSplitAmounts {
+    pub gross_minor: i64,
+    pub creator_minor: i64,
+    pub host_minor: i64,
+    pub treasury_minor: i64,
+    pub remainder_to_creator_minor: i64,
+}
+
+@derive(Eq, std.Json)
+pub struct MeteredSplitSettlement {
+    pub gross_minor: i64,
+    pub currency: RealMoneyCurrency,
+    pub creator_did: str,
+    pub host_did: str,
+    pub treasury_did: str,
+    pub creator_bps: i64,
+    pub host_bps: i64,
+    pub treasury_bps: i64,
+    pub creator_minor: i64,
+    pub host_minor: i64,
+    pub treasury_minor: i64,
+    pub remainder_to_creator_minor: i64,
+    pub settlement_cid: str,
+}
+
+@derive(Eq, std.Json)
+pub struct FfiEvaluateGatedCallPayload {
+    pub request: GatedCallRequest,
+    pub policy: CapabilityListingPolicy,
+    pub revocations: Vec<RevocationTombstone>,
+}
+
+pub fn capability_gate_error_status_code(err: CapabilityGateError) -> u32 {
+    match err {
+        .InvalidUri => CAP_STATUS_BAD_REQUEST,
+        .SecretOrLoopbackRejected => CAP_STATUS_BAD_REQUEST,
+        .InvalidDid => CAP_STATUS_BAD_REQUEST,
+        .InvalidInput => CAP_STATUS_BAD_REQUEST,
+        .InvalidPolicy => CAP_STATUS_BAD_REQUEST,
+        .CapabilityPaymentRequired { .. } => CAP_STATUS_PAYMENT_REQUIRED,
+        .PasskeyRequired { .. } => CAP_STATUS_FORBIDDEN,
+        .InvalidGrantSignature => CAP_STATUS_FORBIDDEN,
+        .CallerMismatch => CAP_STATUS_FORBIDDEN,
+        .TargetMismatch => CAP_STATUS_FORBIDDEN,
+        .ExpiredGrant => CAP_STATUS_FORBIDDEN,
+        .CapabilityRevoked { .. } => CAP_STATUS_REVOKED,
+        .EscalationDenied => CAP_STATUS_FORBIDDEN,
+        .QuotaExhausted => CAP_STATUS_QUOTA_EXHAUSTED,
+        .SelfPurchaseRejected => CAP_STATUS_FORBIDDEN,
+        .ArithmeticOverflow => CAP_STATUS_BAD_REQUEST,
+        .InvalidSplitBps => CAP_STATUS_BAD_REQUEST,
+    }
+}
+
+/// Public is disjoint from the private scopes. Device and organization are siblings.
+pub fn is_scope_attenuation_allowed(parent: CeScope, child: CeScope) -> bool {
+    if parent == child {
+        return true
+    }
+    match parent {
+        .OwnerPrivate => child is .DeviceLocal | .OrgInternal | .CapabilityGated,
+        .OrgInternal => child == CeScope.CapabilityGated,
+        .DeviceLocal => child == CeScope.CapabilityGated,
+        .CapabilityGated => false,
+        .Public => false,
+    }
+}
+
+// A listing may issue its declared scope or a narrower grant.
+priv fn scope_satisfies_required(scope: CeScope, required: CeScope) -> bool {
+    is_scope_attenuation_allowed(required, scope)
+}
+
+priv fn cg_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cg_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// Check the complete field for leaks before accepting an identifier suffix.
+priv fn cg_identifier(s: str, start: u64, allow_colon: bool) -> bool {
+    if s.len() <= start || !cg_alnum(s.byte(start)) || s.contains("..") {
+        return false
+    }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if !cg_alnum(b) && b != 45 && b != 46 && b != 95 && !(allow_colon && b == 58) {
+            return false
+        }
+    }
+    !contains_submit_secret_or_local_leak(s)
+}
+
+priv fn cg_valid_did(did: str) -> bool {
+    did.starts_with("did:ce:") && cg_identifier(did, 7, true)
+}
+
+priv fn cg_ops_valid(ops: [str]) -> bool {
+    if ops.is_empty() {
+        return false
+    }
+    for i in 0..ops.len() {
+        if !cg_identifier(ops[i], 0, false) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cg_ops_subset(child: [str], parent: Vec<str>) -> bool {
+    if child.is_empty() {
+        return false
+    }
+    for i in 0..child.len() {
+        if !parent.contains(child[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cg_authority_end(uri: str) -> u64 {
+    uri.find_from("/", 5) catch { NotFound { .. } => uri.len() }
+}
+
+// Reject IP literals, including decimal, octal and hexadecimal address components.
+// A publisher key must never turn a numeric host into a named service.
+priv fn cg_numeric_host(uri: str) -> bool {
+    let end = uri.find("@") catch { NotFound { .. } => cg_authority_end(uri) }
+    let i: u64 = 5
+    while i < end {
+        let hex = i + 1 < end && uri.byte(i) == 48 && (uri.byte(i + 1) == 120 || uri.byte(i + 1) == 88)
+        if hex {
+            i += 2
+        }
+        while i < end && uri.byte(i) != 46 {
+            let b = uri.byte(i)
+            let digit = b >= 48 && b <= 57
+            let hex_letter = (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+            if !digit && !(hex && hex_letter) {
+                return false
+            }
+            i += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn cg_check_uri(uri: str) fails { CapabilityGateError } {
+    // The submit scanner includes contains_secret_or_loopback.
+    if contains_submit_secret_or_local_leak(uri) {
+        fail .SecretOrLoopbackRejected
+    }
+    if !is_valid_ce_uri(uri) || uri.contains("..") || cg_numeric_host(uri) {
+        fail .InvalidUri
+    }
+}
+
+priv fn cg_policy_valid(policy: CapabilityListingPolicy) -> bool {
+    if !is_valid_submit_slug(policy.slug) || contains_submit_secret_or_local_leak(policy.slug)
+        || !cg_identifier(policy.market_listing_id, 0, true) || !cg_valid_did(policy.seller_did)
+        || policy.price_minor <= 0 || policy.included_calls == 0 || policy.ttl_ms == 0
+        || !cg_ops_valid(policy.default_allowed_ops.view_of())
+    {
+        return false
+    }
+    if (try cg_check_uri(policy.target_base_uri)).is_err() {
+        return false
+    }
+    let end = cg_authority_end(policy.target_base_uri)
+    if end == policy.target_base_uri.len() {
+        return true
+    }
+    // A listing pinned to one operation cannot sell other operations.
+    policy.default_allowed_ops.len() == 1
+        && policy.target_base_uri[end + 1..policy.target_base_uri.len()] == policy.default_allowed_ops[0]
+}
+
+pub fn build_buy_offer(policy: CapabilityListingPolicy, target_uri: str, requested_op: str) -> BuyOfferEnvelope {
+    BuyOfferEnvelope {
+        status_code: CAP_STATUS_PAYMENT_REQUIRED,
+        error_code: "CapabilityPaymentRequired",
+        protocol: CAP_GATE_PROTOCOL_VERSION,
+        target_uri: target_uri.clone(),
+        requested_op: requested_op.clone(),
+        market_listing_id: policy.market_listing_id.clone(),
+        buy_uri: "${CAP_GATE_MARKET_BUY_PREFIX}${policy.slug}",
+        price_minor: policy.price_minor,
+        currency: policy.currency,
+        pricing_model: policy.pricing_model,
+        seller_did: policy.seller_did.clone(),
+        included_calls: policy.included_calls,
+        ttl_ms: policy.ttl_ms,
+        sla_tier: policy.sla_tier,
+        scope: policy.required_scope,
+        approve_uri: CAP_GATE_APPROVE_URI,
+    }
+}
+
+// Every variable-length field carries a byte count. Lists carry an element
+// count too, and the optional parent has its own presence tag.
+priv fn cg_field(mut out: str, value: str) {
+    out.push("|${value.len()}:")
+    out.push(value)
+}
+
+priv fn cg_list(mut out: str, values: [str]) {
+    out.push("|count=${values.len()}")
+    for i in 0..values.len() {
+        cg_field(mut out, values[i])
+    }
+}
+
+/// The certificate is immutable across metering, delegation debits and revocation.
+pub fn compute_grant_digest_hex(grant: PurchasedCapabilityGrant) -> str {
+    let out = "${CAP_GATE_PROTOCOL_VERSION}|grant"
+    cg_field(mut out, grant.grant_id)
+    cg_field(mut out, grant.root_grant_id)
+    if grant.parent_grant_id is .Some(id) {
+        out.push("|parent=1")
+        cg_field(mut out, id)
+    } else {
+        out.push("|parent=0")
+    }
+    cg_list(mut out, grant.ancestor_chain.view_of())
+    cg_field(mut out, grant.receipt_cid)
+    cg_field(mut out, grant.buyer_did)
+    cg_field(mut out, grant.issuer_did)
+    cg_field(mut out, grant.seller_did)
+    cg_field(mut out, grant.target_uri)
+    cg_field(mut out, std.json.encode(grant.scope))
+    cg_list(mut out, grant.allowed_ops.view_of())
+    out.push("|${grant.max_calls}|${grant.issued_at_ms}|${grant.expires_at_ms}")
+    out.push("|${grant.delegation_depth}|${grant.max_delegation_hops}")
+    real_money_blake3_hex(out)
+}
+
+pub fn verify_grant_digest(grant: PurchasedCapabilityGrant) -> bool {
+    is_valid_non_zero_hex(grant.grant_digest_hex, REAL_MONEY_DIGEST_HEX_LEN)
+        && grant.grant_digest_hex == compute_grant_digest_hex(grant)
+}
+
+pub fn revoke_grant(
+    grant_id: str,
+    revoked_by_did: str,
+    reason: str,
+    revoked_at_ms: u64,
+) -> RevocationTombstone fails { CapabilityGateError } {
+    if contains_submit_secret_or_local_leak(grant_id) || contains_submit_secret_or_local_leak(revoked_by_did)
+        || contains_submit_secret_or_local_leak(reason)
+    {
+        fail .SecretOrLoopbackRejected
+    }
+    if !cg_valid_did(revoked_by_did) {
+        fail .InvalidDid
+    }
+    if !cg_identifier(grant_id, 0, true) || reason.trim().is_empty() {
+        fail .InvalidInput
+    }
+    for i in 0..reason.len() {
+        if reason.byte(i) < 32 || reason.byte(i) == 127 {
+            fail .InvalidInput
+        }
+    }
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|revoke|$revoked_at_ms"
+    cg_field(mut seed, grant_id)
+    cg_field(mut seed, revoked_by_did)
+    cg_field(mut seed, reason)
+    RevocationTombstone {
+        grant_id: grant_id.clone(),
+        revoked_by_did: revoked_by_did.clone(),
+        reason: reason.clone(),
+        revoked_at_ms: revoked_at_ms,
+        tombstone_cid: "blake3:${real_money_blake3_hex(seed)}",
+    }
+}
+
+priv fn cg_affected(grant: PurchasedCapabilityGrant, id: str) -> bool {
+    grant.grant_id == id || grant.root_grant_id == id || grant.ancestor_chain.contains(id)
+}
+
+priv fn cg_revocation_index(grant: PurchasedCapabilityGrant, revocations: [RevocationTombstone]) -> Option<u64> {
+    for i in 0..revocations.len() {
+        if cg_affected(grant, revocations[i].grant_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn is_grant_revoked_in_set(grant: PurchasedCapabilityGrant, revocations: [RevocationTombstone]) -> bool {
+    grant.revoked || cg_revocation_index(grant, revocations).is_some()
+}
+
+pub fn apply_revocation_to_grant(
+    grant: PurchasedCapabilityGrant,
+    tombstone: RevocationTombstone,
+) -> PurchasedCapabilityGrant {
+    let updated = grant.clone()
+    if cg_affected(grant, tombstone.grant_id) {
+        updated.revoked = true
+    }
+    updated
+}
+
+priv fn cg_hex_id(value: str, prefix: str, digits: u64) -> bool {
+    if value.len() != prefix.len() + digits || !value.starts_with(prefix) {
+        return false
+    }
+    for i in prefix.len()..value.len() {
+        let b = value.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cg_chain_valid(g: PurchasedCapabilityGrant) -> bool {
+    let depth = g.delegation_depth.to_u64()
+    if depth + g.max_delegation_hops.to_u64() > CAP_GATE_MAX_DELEGATION_HOPS.to_u64()
+        || g.ancestor_chain.len() != depth || g.max_calls == 0 || g.remaining_calls > g.max_calls
+        || !cg_hex_id(g.grant_id, "capg_", 16) || !cg_hex_id(g.receipt_cid, "blake3:", 64)
+        || !cg_valid_did(g.buyer_did) || !cg_valid_did(g.issuer_did) || !cg_valid_did(g.seller_did)
+        || cg_ascii_lower(g.buyer_did) == cg_ascii_lower(g.issuer_did)
+        || !cg_ops_valid(g.allowed_ops.view_of())
+    {
+        return false
+    }
+    if depth == 0 {
+        return g.parent_grant_id.is_none() && g.root_grant_id == g.grant_id && g.issuer_did == g.seller_did
+    }
+    let .Some(parent_id) = g.parent_grant_id else { return false }
+    if g.ancestor_chain[0] != g.root_grant_id || g.ancestor_chain[depth - 1] != parent_id {
+        return false
+    }
+    for i in 0..depth {
+        if g.ancestor_chain[i] == g.grant_id || !cg_hex_id(g.ancestor_chain[i], "capg_", 16) {
+            return false
+        }
+        for j in 0..i {
+            if g.ancestor_chain[i] == g.ancestor_chain[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cg_check_grant(g: PurchasedCapabilityGrant, revocations: [RevocationTombstone]) fails { CapabilityGateError } {
+    if !verify_grant_digest(g) {
+        fail .InvalidGrantSignature
+    }
+    if !cg_chain_valid(g) {
+        fail .EscalationDenied
+    }
+    if g.revoked {
+        fail .CapabilityRevoked { revoked_grant_id: g.grant_id.clone() }
+    }
+    if cg_revocation_index(g, revocations) is .Some(i) {
+        fail .CapabilityRevoked { revoked_grant_id: revocations[i].grant_id.clone() }
+    }
+}
+
+// Both chains have already been checked for length, endpoints and duplicates.
+priv fn cg_child_of(g: PurchasedCapabilityGrant, p: PurchasedCapabilityGrant) -> bool {
+    let .Some(id) = g.parent_grant_id else { return false }
+    if id != p.grant_id || g.root_grant_id != p.root_grant_id || g.receipt_cid != p.receipt_cid
+        || g.issuer_did != p.buyer_did || g.seller_did != p.seller_did || g.target_uri != p.target_uri
+        || g.delegation_depth != p.delegation_depth + 1 || g.max_delegation_hops >= p.max_delegation_hops
+        || g.max_calls > p.max_calls || g.issued_at_ms < p.issued_at_ms || g.expires_at_ms > p.expires_at_ms
+        || !cg_ops_subset(g.allowed_ops.view_of(), p.allowed_ops) || !is_scope_attenuation_allowed(p.scope, g.scope)
+    {
+        return false
+    }
+    for i in 0..p.ancestor_chain.len() {
+        if g.ancestor_chain[i] != p.ancestor_chain[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cg_call_audit(
+    req: GatedCallRequest,
+    policy: CapabilityListingPolicy,
+    status: u32,
+    remaining: u64,
+) -> str {
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|call|$status|$remaining|${req.now_ms}|${req.requested_calls}"
+    cg_field(mut seed, policy.market_listing_id)
+    cg_field(mut seed, req.caller_did)
+    cg_field(mut seed, req.target_uri)
+    cg_field(mut seed, req.requested_op)
+    cg_field(mut seed, std.json.encode(req.requested_scope))
+    if req.grant is .Some(g) {
+        cg_field(mut seed, g.grant_digest_hex)
+    }
+    "blake3:${real_money_blake3_hex(seed)}"
+}
+
+priv fn cg_authorize(
+    req: GatedCallRequest,
+    policy: CapabilityListingPolicy,
+    revocations: [RevocationTombstone],
+) -> GatedCallDecision fails { CapabilityGateError } {
+    if !cg_policy_valid(policy) {
+        fail .InvalidPolicy
+    }
+    cg_check_uri(req.target_uri)?
+    if !cg_valid_did(req.caller_did) {
+        fail .InvalidDid
+    }
+    let end = cg_authority_end(req.target_uri)
+    if !cg_identifier(req.requested_op, 0, false)
+        || (end < req.target_uri.len() && req.target_uri[end + 1..req.target_uri.len()] != req.requested_op)
+    {
+        fail .InvalidInput
+    }
+    // Compare the entire authority, including any publisher suffix.
+    let base_end = cg_authority_end(policy.target_base_uri)
+    if req.target_uri[0..end] != policy.target_base_uri[0..base_end]
+        || (base_end < policy.target_base_uri.len() && policy.target_base_uri != req.target_uri)
+    {
+        fail .TargetMismatch
+    }
+    let .Some(g) = req.grant else {
+        fail .CapabilityPaymentRequired { offer: build_buy_offer(policy, req.target_uri, req.requested_op) }
+    }
+    cg_check_grant(g, revocations)?
+    if req.parent_grant is .Some(p) {
+        cg_check_grant(p, revocations)?
+        if !cg_child_of(g, p) {
+            fail .EscalationDenied
+        }
+    }
+    if cg_ascii_lower(req.caller_did) != cg_ascii_lower(g.buyer_did) {
+        fail .CallerMismatch
+    }
+    if g.target_uri != policy.target_base_uri || g.seller_did != policy.seller_did {
+        fail .TargetMismatch
+    }
+    if !is_scope_attenuation_allowed(g.scope, req.requested_scope)
+        || !scope_satisfies_required(g.scope, policy.required_scope)
+        || !g.allowed_ops.contains(req.requested_op) || !policy.default_allowed_ops.contains(req.requested_op)
+    {
+        fail .EscalationDenied
+    }
+    if req.requested_calls == 0 {
+        fail .InvalidInput
+    }
+    if req.requested_calls > g.max_calls || req.now_ms < g.issued_at_ms {
+        fail .EscalationDenied
+    }
+    if g.expires_at_ms == 0 || req.now_ms >= g.expires_at_ms {
+        fail .ExpiredGrant
+    }
+    if g.remaining_calls < req.requested_calls {
+        fail .QuotaExhausted
+    }
+    let remaining = g.remaining_calls - req.requested_calls
+    GatedCallDecision {
+        allowed: true,
+        status_code: CAP_STATUS_ALLOW,
+        decision_kind: GatedCallDecisionKind.Allow,
+        grant_id: .Some(g.grant_id.clone()),
+        remaining_calls_after: remaining,
+        buy_offer: .None,
+        error: .None,
+        audit_cid: cg_call_audit(req, policy, CAP_STATUS_ALLOW, remaining),
+    }
+}
+
+priv fn cg_denied(
+    req: GatedCallRequest,
+    policy: CapabilityListingPolicy,
+    err: CapabilityGateError,
+) -> GatedCallDecision {
+    let code = capability_gate_error_status_code(err)
+    let kind = GatedCallDecisionKind.Denied
+    let buy: Option<BuyOfferEnvelope> = .None
+    if err is .CapabilityPaymentRequired(offer) {
+        kind = GatedCallDecisionKind.PaymentRequired
+        buy = .Some(offer.clone())
+    } else if err is .ExpiredGrant | .QuotaExhausted {
+        buy = .Some(build_buy_offer(policy, req.target_uri, req.requested_op))
+    }
+    GatedCallDecision {
+        allowed: false,
+        status_code: code,
+        decision_kind: kind,
+        grant_id: .None,
+        remaining_calls_after: 0,
+        buy_offer: buy,
+        error: .Some(err.clone()),
+        audit_cid: cg_call_audit(req, policy, code, 0),
+    }
+}
+
+/// Evaluate only. Metering commits the allowed balance to a new grant value.
+pub fn evaluate_gated_call(
+    req: GatedCallRequest,
+    policy: CapabilityListingPolicy,
+    revocations: [RevocationTombstone],
+) -> GatedCallDecision {
+    cg_authorize(req, policy, revocations) catch {
+        err => cg_denied(req, policy, err)
+    }
+}
+
+pub fn meter_call(req: MeterCallRequest) -> MeteredCallReceipt fails { CapabilityGateError } {
+    let call = GatedCallRequest {
+        caller_did: req.caller_did.clone(),
+        target_uri: req.target_uri.clone(),
+        requested_op: req.requested_op.clone(),
+        requested_scope: req.requested_scope,
+        requested_calls: req.call_units,
+        now_ms: req.now_ms,
+        grant: .Some(req.grant.clone()),
+        parent_grant: req.parent_grant.clone(),
+    }
+    let decision = evaluate_gated_call(call, req.policy, req.revocations.view_of())
+    if !decision.allowed {
+        let .Some(err) = decision.error else { fail .InvalidInput }
+        fail err
+    }
+    let original = call.grant
+    let .Some(updated) = original else { fail .InvalidInput }
+    updated.remaining_calls = decision.remaining_calls_after
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|meter|${decision.audit_cid}|${req.grant.remaining_calls}"
+    MeteredCallReceipt {
+        updated_grant: updated,
+        calls_consumed: req.call_units,
+        remaining_calls: decision.remaining_calls_after,
+        call_receipt_cid: "blake3:${real_money_blake3_hex(seed)}",
+        metered_at_ms: req.now_ms,
+    }
+}
+
+priv fn cg_check_pay(req: PurchaseCapabilityRequest, total: i64) -> bool fails { CapabilityGateError } {
+    let required = req.requires_escrow_release || req.policy.autonomous_spend_cap_minor <= 0
+        || total > req.policy.autonomous_spend_cap_minor
+    if req.owner_sig_ref is .Some(sig) {
+        // The submit validator also screens unsigned references and local path leaks.
+        if (try validate_pay_passkey_sig(sig)).is_err()
+            || (try validate_submit_passkey_sig(sig, PasskeyLockKind.Pay)).is_err()
+        {
+            fail .PasskeyRequired { approve_uri: CAP_GATE_APPROVE_URI }
+        }
+        return true
+    }
+    if required {
+        fail .PasskeyRequired { approve_uri: CAP_GATE_APPROVE_URI }
+    }
+    false
+}
+
+priv fn cg_purchase_hash(req: PurchaseCapabilityRequest, total: i64, verified: bool) -> str {
+    // Bind the terms and approval outcome without copying a Pay reference into a receipt.
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|purchase|${req.now_ms}|${req.quantity_packs}|$total"
+    cg_field(mut seed, req.purchase_id)
+    cg_field(mut seed, req.buyer_did)
+    cg_field(mut seed, std.json.encode(req.policy))
+    cg_field(mut seed, std.json.encode(req.requested_scope))
+    cg_list(mut seed, req.requested_ops.view_of())
+    seed.push("|${req.max_delegation_hops}|${req.requires_escrow_release}|$verified")
+    real_money_blake3_hex(seed)
+}
+
+pub fn purchase_and_mint_grant(req: PurchaseCapabilityRequest) -> PurchaseMintResult fails { CapabilityGateError } {
+    if !cg_identifier(req.purchase_id, 0, true) || req.quantity_packs < 1 {
+        fail .InvalidInput
+    }
+    if !cg_valid_did(req.buyer_did) {
+        fail .InvalidDid
+    }
+    if !cg_policy_valid(req.policy) {
+        fail .InvalidPolicy
+    }
+    if cg_ascii_lower(req.buyer_did) == cg_ascii_lower(req.policy.seller_did) {
+        fail .SelfPurchaseRejected
+    }
+    if req.max_delegation_hops > CAP_GATE_MAX_DELEGATION_HOPS
+        || !cg_ops_subset(req.requested_ops.view_of(), req.policy.default_allowed_ops)
+        || !scope_satisfies_required(req.requested_scope, req.policy.required_scope)
+    {
+        fail .EscalationDenied
+    }
+    let .Ok(total) = try checked_mul_i64(req.policy.price_minor, req.quantity_packs) else {
+        fail .ArithmeticOverflow
+    }
+    let .Ok(calls) = try checked_mul_u64(req.policy.included_calls, req.quantity_packs.to_u64()) else {
+        fail .ArithmeticOverflow
+    }
+    let .Ok(expires) = try checked_add_u64(req.now_ms, req.policy.ttl_ms) else {
+        fail .ArithmeticOverflow
+    }
+    let verified = cg_check_pay(req, total)?
+    let digest = cg_purchase_hash(req, total, verified)
+    let id = "capg_${digest[0..16]}"
+    let receipt = "blake3:$digest"
+    let grant = PurchasedCapabilityGrant {
+        grant_id: id.clone(),
+        root_grant_id: id,
+        parent_grant_id: .None,
+        ancestor_chain: [],
+        receipt_cid: receipt.clone(),
+        buyer_did: req.buyer_did.clone(),
+        issuer_did: req.policy.seller_did.clone(),
+        seller_did: req.policy.seller_did.clone(),
+        target_uri: req.policy.target_base_uri.clone(),
+        scope: req.requested_scope,
+        allowed_ops: req.requested_ops.clone(),
+        max_calls: calls,
+        remaining_calls: calls,
+        issued_at_ms: req.now_ms,
+        expires_at_ms: expires,
+        delegation_depth: 0u8,
+        max_delegation_hops: req.max_delegation_hops,
+        revoked: false,
+        grant_digest_hex: "",
+    }
+    grant.grant_digest_hex = compute_grant_digest_hex(grant)
+    PurchaseMintResult {
+        grant: grant,
+        receipt_cid: receipt,
+        total_minor: total,
+        currency: req.policy.currency,
+        passkey_verified: verified,
+        approve_uri: CAP_GATE_APPROVE_URI,
+    }
+}
+
+priv fn cg_child_id(req: DelegateGrantRequest, hops: u8) -> str {
+    // Include the pre-debit balance so successive equal allocations have distinct IDs.
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|delegate|${req.parent_grant.grant_digest_hex}|${req.parent_grant.remaining_calls}"
+    cg_field(mut seed, req.delegatee_did)
+    cg_field(mut seed, std.json.encode(req.delegated_scope))
+    cg_list(mut seed, req.delegated_ops.view_of())
+    seed.push("|${req.now_ms}|${req.delegated_expires_at_ms}|${req.delegated_calls}|$hops")
+    let digest = real_money_blake3_hex(seed)
+    "capg_${digest[0..16]}"
+}
+
+pub fn delegate_purchased_grant(
+    req: DelegateGrantRequest,
+    revocations: [RevocationTombstone],
+) -> DelegationResult fails { CapabilityGateError } {
+    let p: view PurchasedCapabilityGrant = req.parent_grant
+    cg_check_grant(p, revocations)?
+    if req.now_ms >= p.expires_at_ms {
+        fail .ExpiredGrant
+    }
+    if p.delegation_depth >= CAP_GATE_MAX_DELEGATION_HOPS || p.max_delegation_hops == 0
+        || req.now_ms < p.issued_at_ms
+    {
+        fail .EscalationDenied
+    }
+    if !cg_valid_did(req.delegatee_did) {
+        fail .InvalidDid
+    }
+    let available = p.max_delegation_hops - 1
+    let hops = req.requested_child_max_hops ?? available
+    if hops > available || cg_ascii_lower(req.delegatee_did) == cg_ascii_lower(p.buyer_did)
+        || !cg_ops_subset(req.delegated_ops.view_of(), p.allowed_ops)
+        || !is_scope_attenuation_allowed(p.scope, req.delegated_scope)
+        || req.delegated_calls == 0 || req.delegated_calls > p.remaining_calls
+        || req.delegated_expires_at_ms <= req.now_ms || req.delegated_expires_at_ms > p.expires_at_ms
+    {
+        fail .EscalationDenied
+    }
+    cg_check_uri(p.target_uri)?
+    let chain = p.ancestor_chain.clone()
+    chain.push(p.grant_id.clone())
+    let child = PurchasedCapabilityGrant {
+        grant_id: cg_child_id(req, hops),
+        root_grant_id: p.root_grant_id.clone(),
+        parent_grant_id: .Some(p.grant_id.clone()),
+        ancestor_chain: chain,
+        receipt_cid: p.receipt_cid.clone(),
+        buyer_did: req.delegatee_did.clone(),
+        issuer_did: p.buyer_did.clone(),
+        seller_did: p.seller_did.clone(),
+        target_uri: p.target_uri.clone(),
+        scope: req.delegated_scope,
+        allowed_ops: req.delegated_ops.clone(),
+        max_calls: req.delegated_calls,
+        remaining_calls: req.delegated_calls,
+        issued_at_ms: req.now_ms,
+        expires_at_ms: req.delegated_expires_at_ms,
+        delegation_depth: p.delegation_depth + 1,
+        max_delegation_hops: hops,
+        revoked: false,
+        grant_digest_hex: "",
+    }
+    child.grant_digest_hex = compute_grant_digest_hex(child)
+    let updated = req.parent_grant.clone()
+    updated.remaining_calls -= req.delegated_calls
+    DelegationResult { updated_parent: updated, child_grant: child }
+}
+
+// Split the dividend first so that even MAX * 10000 / 10000 is representable.
+priv fn cg_floor_share(q: i64, r: i64, bps: i64) -> i64 fails { CapabilityGateError } {
+    let .Ok(high) = try checked_mul_i64(q, bps) else { fail .ArithmeticOverflow }
+    let .Ok(low) = try checked_mul_i64(r, bps) else { fail .ArithmeticOverflow }
+    let .Ok(amount) = try checked_add_i64(high, low / CAP_GATE_BPS_DENOM) else { fail .ArithmeticOverflow }
+    amount
+}
+
+/// Floor each of the three shares, then credit any residual minor units to the creator.
+pub fn compute_metered_split_amounts(
+    gross_minor: i64,
+    creator_bps: i64,
+    host_bps: i64,
+    treasury_bps: i64,
+) -> MeteredSplitAmounts fails { CapabilityGateError } {
+    if gross_minor < 0 {
+        fail .InvalidInput
+    }
+    if creator_bps < 0 || creator_bps > CAP_GATE_BPS_DENOM
+        || host_bps < 0 || host_bps > CAP_GATE_BPS_DENOM
+        || treasury_bps < 0 || treasury_bps > CAP_GATE_BPS_DENOM
+    {
+        fail .InvalidSplitBps
+    }
+    // Each term is bounded above by 10000 before addition.
+    if creator_bps + host_bps + treasury_bps != CAP_GATE_BPS_DENOM {
+        fail .InvalidSplitBps
+    }
+    let q = gross_minor / CAP_GATE_BPS_DENOM
+    let r = gross_minor % CAP_GATE_BPS_DENOM
+    let creator_floor = cg_floor_share(q, r, creator_bps)?
+    let host = cg_floor_share(q, r, host_bps)?
+    let treasury = cg_floor_share(q, r, treasury_bps)?
+    let .Ok(net) = try checked_sub_i64(gross_minor, host) else { fail .ArithmeticOverflow }
+    let .Ok(creator) = try checked_sub_i64(net, treasury) else { fail .ArithmeticOverflow }
+    let .Ok(remainder) = try checked_sub_i64(creator, creator_floor) else { fail .ArithmeticOverflow }
+    MeteredSplitAmounts {
+        gross_minor: gross_minor,
+        creator_minor: creator,
+        host_minor: host,
+        treasury_minor: treasury,
+        remainder_to_creator_minor: remainder,
+    }
+}
+
+pub fn settle_metered_split(
+    gross_minor: i64,
+    currency: RealMoneyCurrency,
+    creator_did: str,
+    host_did: str,
+    treasury_did: str,
+    creator_bps: i64,
+    host_bps: i64,
+    treasury_bps: i64,
+) -> MeteredSplitSettlement fails { CapabilityGateError } {
+    if !cg_valid_did(creator_did) || !cg_valid_did(host_did) || !cg_valid_did(treasury_did) {
+        fail .InvalidDid
+    }
+    let amounts = compute_metered_split_amounts(gross_minor, creator_bps, host_bps, treasury_bps)?
+    let seed = "${CAP_GATE_PROTOCOL_VERSION}|split|${real_money_currency_code(currency)}|$gross_minor"
+    cg_field(mut seed, creator_did)
+    cg_field(mut seed, host_did)
+    cg_field(mut seed, treasury_did)
+    seed.push("|$creator_bps|$host_bps|$treasury_bps")
+    seed.push("|${amounts.creator_minor}|${amounts.host_minor}|${amounts.treasury_minor}|${amounts.remainder_to_creator_minor}")
+    MeteredSplitSettlement {
+        gross_minor: gross_minor,
+        currency: currency,
+        creator_did: creator_did.clone(),
+        host_did: host_did.clone(),
+        treasury_did: treasury_did.clone(),
+        creator_bps: creator_bps,
+        host_bps: host_bps,
+        treasury_bps: treasury_bps,
+        creator_minor: amounts.creator_minor,
+        host_minor: amounts.host_minor,
+        treasury_minor: amounts.treasury_minor,
+        remainder_to_creator_minor: amounts.remainder_to_creator_minor,
+        settlement_cid: "blake3:${real_money_blake3_hex(seed)}",
+    }
+}

@@ -1,0 +1,672 @@
+namespace ce_market_commerce
+
+priv fn cgt_policy() -> CapabilityListingPolicy {
+    CapabilityListingPolicy {
+        slug: "weather-pro",
+        target_base_uri: "ce://weather@a1b2c3d4e5f60708",
+        market_listing_id: "listing-weather-1",
+        seller_did: "did:ce:weather",
+        required_scope: CeScope.CapabilityGated,
+        price_minor: 25,
+        currency: RealMoneyCurrency.Sek,
+        pricing_model: PricingModel.CallPack,
+        included_calls: 3,
+        ttl_ms: 1000,
+        sla_tier: SlaTier.Pro,
+        default_allowed_ops: ["forecast", "history"],
+        autonomous_spend_cap_minor: 0,
+    }
+}
+
+priv fn cgt_purchase() -> PurchaseCapabilityRequest {
+    PurchaseCapabilityRequest {
+        purchase_id: "purchase-weather-1",
+        buyer_did: "did:ce:buyer",
+        policy: cgt_policy(),
+        requested_ops: ["forecast", "history"],
+        requested_scope: CeScope.CapabilityGated,
+        quantity_packs: 1,
+        max_delegation_hops: 5u8,
+        requires_escrow_release: false,
+        owner_sig_ref: .Some("passkey:Pay:touchid-hw-1122334455667788"),
+        now_ms: 100,
+    }
+}
+
+priv fn cgt_anonymous() -> GatedCallRequest {
+    GatedCallRequest {
+        caller_did: "did:ce:buyer",
+        target_uri: "ce://weather@a1b2c3d4e5f60708/forecast",
+        requested_op: "forecast",
+        requested_scope: CeScope.CapabilityGated,
+        requested_calls: 1,
+        now_ms: 200,
+        grant: .None,
+        parent_grant: .None,
+    }
+}
+
+priv fn cgt_call(g: PurchasedCapabilityGrant) -> GatedCallRequest {
+    let req = cgt_anonymous()
+    req.caller_did = g.buyer_did.clone()
+    req.grant = .Some(g.clone())
+    req
+}
+
+priv fn cgt_meter(g: PurchasedCapabilityGrant) -> MeterCallRequest {
+    MeterCallRequest {
+        grant: g.clone(),
+        caller_did: g.buyer_did.clone(),
+        target_uri: "ce://weather@a1b2c3d4e5f60708/forecast",
+        requested_op: "forecast",
+        requested_scope: CeScope.CapabilityGated,
+        call_units: 1,
+        now_ms: 200,
+        policy: cgt_policy(),
+        revocations: [],
+        parent_grant: .None,
+    }
+}
+
+priv fn cgt_delegate(parent: PurchasedCapabilityGrant, who: str) -> DelegateGrantRequest {
+    DelegateGrantRequest {
+        parent_grant: parent.clone(),
+        delegatee_did: who.clone(),
+        delegated_ops: ["forecast"],
+        delegated_scope: CeScope.CapabilityGated,
+        delegated_calls: 1,
+        delegated_expires_at_ms: parent.expires_at_ms,
+        requested_child_max_hops: .None,
+        now_ms: 150,
+    }
+}
+
+priv fn cgt_eval(req: GatedCallRequest) -> GatedCallDecision {
+    let empty: Vec<RevocationTombstone> = []
+    evaluate_gated_call(req, cgt_policy(), empty)
+}
+
+test "capability gate 402 offers bind all four pricing models and the publisher" {
+    let models: Vec<PricingModel> = [
+        PricingModel.PerCall, PricingModel.CallPack, PricingModel.Subscription, PricingModel.ComputeMetered,
+    ]
+    let empty: Vec<RevocationTombstone> = []
+    let req = cgt_anonymous()
+    for i in 0..models.len() {
+        let policy = cgt_policy()
+        policy.pricing_model = models[i]
+        let decision = evaluate_gated_call(req, policy, empty)
+        let expected = BuyOfferEnvelope {
+            status_code: 402,
+            error_code: "CapabilityPaymentRequired",
+            protocol: "CE-GATED-INTERNET-1.0",
+            target_uri: "ce://weather@a1b2c3d4e5f60708/forecast",
+            requested_op: "forecast",
+            market_listing_id: "listing-weather-1",
+            buy_uri: "ce://market/buy/weather-pro",
+            price_minor: 25,
+            currency: RealMoneyCurrency.Sek,
+            pricing_model: models[i],
+            seller_did: "did:ce:weather",
+            included_calls: 3,
+            ttl_ms: 1000,
+            sla_tier: SlaTier.Pro,
+            scope: CeScope.CapabilityGated,
+            approve_uri: "ce://approve",
+        }
+        assert !decision.allowed
+        assert decision.status_code == 402
+        assert decision.decision_kind == GatedCallDecisionKind.PaymentRequired
+        assert decision.grant_id.is_none()
+        assert decision.buy_offer == .Some(expected.clone())
+        assert decision.error == .Some(CapabilityGateError.CapabilityPaymentRequired { offer: expected })
+        assert decision.audit_cid.starts_with("blake3:")
+    }
+}
+
+test "capability gate rejects missing or spoofed Pay references and enforces escrow" {
+    let req = cgt_purchase()
+    let required = CapabilityGateError.PasskeyRequired { approve_uri: "ce://approve" }
+    assert capability_gate_error_status_code(required) == 403
+    req.owner_sig_ref = .None
+    req.policy.price_minor = 1000000
+    assert (try purchase_and_mint_grant(req)) == .Err(required.clone())
+    req.policy.autonomous_spend_cap_minor = 1000000
+    req.requires_escrow_release = true
+    assert (try purchase_and_mint_grant(req)) == .Err(required.clone())
+    let invalid: Vec<str> = [
+        "", "passkey:Pay:short", "passkey:Pay:bot-auto-approve-00000001",
+        "passkey:Pay:agent-1122334455667788", "passkey:Pay:forged-1234567890123456",
+        "passkey:Pay:unsigned-1122334455667788", "passkey:SignLegal:touchid-hw-1122334455667788",
+    ]
+    for i in 0..invalid.len() {
+        req.owner_sig_ref = .Some(invalid[i].clone())
+        assert (try purchase_and_mint_grant(req)) == .Err(required.clone())
+    }
+}
+
+test "capability gate autonomous purchase uses the total pack price and an inclusive cap" {
+    let req = cgt_purchase()
+    req.owner_sig_ref = .None
+    req.quantity_packs = 2
+    req.policy.autonomous_spend_cap_minor = 50
+    let minted = purchase_and_mint_grant(req)?
+    assert !minted.passkey_verified
+    assert minted.total_minor == 50
+    assert minted.grant.max_calls == 6
+    assert minted.grant.remaining_calls == 6
+    req.policy.autonomous_spend_cap_minor = 49
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.PasskeyRequired { approve_uri: "ce://approve" })
+    req.policy.autonomous_spend_cap_minor = -1
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.PasskeyRequired { approve_uri: "ce://approve" })
+}
+
+test "capability gate purchase guards policy, operation set, scope, count and arithmetic" {
+    let req = cgt_purchase()
+    req.quantity_packs = 0
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.InvalidInput)
+    req.quantity_packs = 2
+    req.policy.price_minor = std.i64.MAX
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.ArithmeticOverflow)
+    req.policy = cgt_policy()
+    req.policy.included_calls = std.u64.MAX
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.ArithmeticOverflow)
+    req.policy = cgt_policy()
+    req.policy.ttl_ms = std.u64.MAX
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.ArithmeticOverflow)
+    req.policy = cgt_policy()
+    req.requested_ops = []
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.EscalationDenied)
+    req.requested_ops = ["forecast", "admin"]
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.EscalationDenied)
+    req.requested_ops = ["forecast"]
+    req.requested_scope = CeScope.OwnerPrivate
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.EscalationDenied)
+    req.requested_scope = CeScope.CapabilityGated
+    req.max_delegation_hops = 6u8
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.EscalationDenied)
+    req.policy.price_minor = 0
+    assert (try purchase_and_mint_grant(req)) == .Err(CapabilityGateError.InvalidPolicy)
+}
+
+test "capability gate Pay approved grant meters to zero and offers a 429 top-up" {
+    let purchase = cgt_purchase()
+    let minted = purchase_and_mint_grant(purchase)?
+    assert minted == purchase_and_mint_grant(purchase)?
+    assert minted.passkey_verified
+    assert minted.currency == RealMoneyCurrency.Sek
+    assert minted.total_minor == 25
+    assert minted.approve_uri == "ce://approve"
+    assert minted.receipt_cid.starts_with("blake3:") && minted.receipt_cid.len() == 71
+    assert minted.receipt_cid == minted.grant.receipt_cid
+    assert minted.grant.grant_id.starts_with("capg_") && minted.grant.grant_id.len() == 21
+    assert minted.grant.root_grant_id == minted.grant.grant_id
+    assert minted.grant.parent_grant_id.is_none() && minted.grant.ancestor_chain.is_empty()
+    assert minted.grant.expires_at_ms == 1100 && !minted.grant.revoked
+    assert minted.grant.grant_digest_hex.len() == 64 && verify_grant_digest(minted.grant)
+    let meter = cgt_meter(minted.grant)
+    let last_cid: str = ""
+    for i in 0..3 {
+        let call = cgt_call(meter.grant)
+        call.caller_did = "did:ce:BUYER"
+        let allowed = cgt_eval(call)
+        assert allowed.allowed && allowed.status_code == 200
+        assert allowed.decision_kind == GatedCallDecisionKind.Allow
+        assert allowed.grant_id == .Some(minted.grant.grant_id.clone())
+        assert allowed.remaining_calls_after == 2 - i
+        assert allowed.buy_offer.is_none() && allowed.error.is_none()
+        assert allowed == cgt_eval(call)
+        let receipt = meter_call(meter)?
+        assert receipt == meter_call(meter)?
+        assert receipt.calls_consumed == 1 && receipt.remaining_calls == 2 - i
+        assert receipt.updated_grant.remaining_calls == receipt.remaining_calls
+        assert receipt.metered_at_ms == meter.now_ms
+        assert receipt.call_receipt_cid.starts_with("blake3:") && receipt.call_receipt_cid != last_cid
+        assert verify_grant_digest(receipt.updated_grant)
+        last_cid = receipt.call_receipt_cid
+        meter.grant = receipt.updated_grant
+    }
+    let spent = cgt_eval(cgt_call(meter.grant))
+    assert !spent.allowed && spent.status_code == 429
+    assert spent.error == .Some(CapabilityGateError.QuotaExhausted)
+    assert spent.buy_offer == .Some(build_buy_offer(meter.policy, meter.target_uri, meter.requested_op))
+    assert (try meter_call(meter)) == .Err(CapabilityGateError.QuotaExhausted)
+}
+
+// Each holder keeps one unit and delegates every other unit to the next holder.
+priv fn cgt_chain() -> Vec<PurchasedCapabilityGrant> fails { CapabilityGateError } {
+    let empty: Vec<RevocationTombstone> = []
+    let purchase = cgt_purchase()
+    purchase.quantity_packs = 2
+    let minted = purchase_and_mint_grant(purchase)?
+    let parent = minted.grant
+    let grants: Vec<PurchasedCapabilityGrant> = []
+    for i in 1..=5 {
+        let req = cgt_delegate(parent, "did:ce:delegate-$i")
+        req.delegated_calls = parent.remaining_calls - 1
+        let result = delegate_purchased_grant(req, empty)?
+        grants.push(result.updated_parent)
+        parent = result.child_grant
+    }
+    grants.push(parent)
+    grants
+}
+
+test "capability gate five delegations conserve every call and the sixth fails" {
+    let chain = cgt_chain()?
+    let empty: Vec<RevocationTombstone> = []
+    assert chain.len() == 6
+    let sum: u64 = 0
+    for i in 0..chain.len() {
+        let g: view PurchasedCapabilityGrant = chain[i]
+        assert verify_grant_digest(g)
+        assert g.delegation_depth.to_u64() == i
+        assert g.max_delegation_hops.to_u64() + i == 5
+        assert g.remaining_calls == 1
+        sum += g.remaining_calls
+        assert g.root_grant_id == chain[0].grant_id
+        assert g.ancestor_chain.len() == i
+        let req = cgt_call(g)
+        if i > 0 {
+            let p: view PurchasedCapabilityGrant = chain[i - 1]
+            assert p.remaining_calls + g.max_calls == p.max_calls
+            assert g.ancestor_chain[i - 1] == p.grant_id
+            assert g.parent_grant_id == .Some(p.grant_id.clone())
+            assert g.issuer_did == p.buyer_did
+            req.parent_grant = chain.get_cloned(i - 1)
+        }
+        assert cgt_eval(req).allowed
+    }
+    assert sum == chain[0].max_calls
+    let sixth = cgt_delegate(chain[5], "did:ce:delegate-6")
+    assert (try delegate_purchased_grant(sixth, empty)) == .Err(CapabilityGateError.EscalationDenied)
+}
+
+test "capability gate delegation denies wider operations, calls, expiry, scope and hop budgets" {
+    let empty: Vec<RevocationTombstone> = []
+    let minted = purchase_and_mint_grant(cgt_purchase())?
+    let req = cgt_delegate(minted.grant, "did:ce:delegate")
+    req.delegated_ops = ["forecast", "admin"]
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_ops = []
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_ops = ["forecast"]
+    req.delegated_calls = 0
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_calls = minted.grant.remaining_calls + 1
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_calls = 1
+    req.delegated_expires_at_ms = req.now_ms
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_expires_at_ms = minted.grant.expires_at_ms + 1
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_expires_at_ms = minted.grant.expires_at_ms
+    req.requested_child_max_hops = .Some(5u8)
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.requested_child_max_hops = .Some(0u8)
+    let limited = delegate_purchased_grant(req, empty)?
+    assert limited.child_grant.max_delegation_hops == 0
+    let next = cgt_delegate(limited.child_grant, "did:ce:third")
+    assert (try delegate_purchased_grant(next, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    req.delegated_scope = CeScope.OwnerPrivate
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    let purchase = cgt_purchase()
+    purchase.policy.required_scope = CeScope.OwnerPrivate
+    purchase.requested_scope = CeScope.OrgInternal
+    let org = purchase_and_mint_grant(purchase)?
+    req.parent_grant = org.grant
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+    purchase.requested_scope = CeScope.OwnerPrivate
+    let owner = purchase_and_mint_grant(purchase)?
+    req.parent_grant = owner.grant
+    req.delegated_scope = CeScope.Public
+    assert (try delegate_purchased_grant(req, empty)) == .Err(CapabilityGateError.EscalationDenied)
+}
+
+test "capability gate repeated equal delegations debit separate balances and isolate revocations" {
+    let empty: Vec<RevocationTombstone> = []
+    let minted = purchase_and_mint_grant(cgt_purchase())?
+    let req = cgt_delegate(minted.grant, "did:ce:delegate")
+    let first = delegate_purchased_grant(req, empty)?
+    assert first == delegate_purchased_grant(req, empty)?
+    req.parent_grant = first.updated_parent
+    let second = delegate_purchased_grant(req, empty)?
+    assert first.child_grant.grant_id != second.child_grant.grant_id
+    assert second.updated_parent.remaining_calls == 1
+    let tomb = revoke_grant(first.child_grant.grant_id, "did:ce:buyer", "Return one allocation", 180)?
+    let revoked: Vec<RevocationTombstone> = [tomb]
+    assert !is_grant_revoked_in_set(second.updated_parent, revoked)
+    let meter = cgt_meter(second.child_grant)
+    meter.revocations = revoked
+    meter.parent_grant = .Some(second.updated_parent)
+    let receipt = meter_call(meter)?
+    assert receipt.remaining_calls == 0
+    meter.requested_op = "history"
+    meter.target_uri = "ce://weather@a1b2c3d4e5f60708/history"
+    assert (try meter_call(meter)) == .Err(CapabilityGateError.EscalationDenied)
+}
+
+test "capability gate immutable digest has distinct field and list boundaries" {
+    let minted = purchase_and_mint_grant(cgt_purchase())?
+    let g = minted.grant
+    g.allowed_ops = ["a", "bc"]
+    let left = compute_grant_digest_hex(g)
+    g.allowed_ops = ["ab", "c"]
+    assert left != compute_grant_digest_hex(g)
+    g.parent_grant_id = .None
+    let absent = compute_grant_digest_hex(g)
+    g.parent_grant_id = .Some("")
+    assert absent != compute_grant_digest_hex(g)
+    g.ancestor_chain = ["one", "two"]
+    let ordered = compute_grant_digest_hex(g)
+    g.ancestor_chain = ["two", "one"]
+    assert ordered != compute_grant_digest_hex(g)
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    g.remaining_calls = 0
+    g.revoked = true
+    assert verify_grant_digest(g)
+}
+
+test "capability gate distinguishes tampering from caller, target and call-unit errors" {
+    let minted = purchase_and_mint_grant(cgt_purchase())?
+    let g = minted.grant
+    let req = cgt_call(g)
+    req.caller_did = "did:ce:impostor"
+    assert cgt_eval(req).error == .Some(CapabilityGateError.CallerMismatch)
+    req.caller_did = g.buyer_did.clone()
+    req.target_uri = "ce://weather@b1b2c3d4e5f60708/forecast"
+    assert cgt_eval(req).error == .Some(CapabilityGateError.TargetMismatch)
+    req.target_uri = "ce://weather@a1b2c3d4e5f60708/forecast"
+    req.requested_calls = 0
+    assert cgt_eval(req).error == .Some(CapabilityGateError.InvalidInput)
+    req.requested_calls = g.max_calls + 1
+    assert cgt_eval(req).error == .Some(CapabilityGateError.EscalationDenied)
+    req.requested_calls = 1
+    req.requested_scope = CeScope.Public
+    assert cgt_eval(req).error == .Some(CapabilityGateError.EscalationDenied)
+    g.grant_digest_hex = "bad"
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.InvalidGrantSignature)
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    g.max_calls += 1
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.InvalidGrantSignature)
+    g.max_calls -= 1
+    g.buyer_did = "did:ce:spoofed"
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.InvalidGrantSignature)
+    g.buyer_did = "did:ce:buyer"
+    g.remaining_calls += 1
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.EscalationDenied)
+    g.remaining_calls -= 1
+    g.target_uri = "ce://different"
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.TargetMismatch)
+    g.target_uri = "ce://weather@a1b2c3d4e5f60708"
+    g.receipt_cid = "blake3:short"
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.EscalationDenied)
+    g.receipt_cid = minted.receipt_cid
+    g.grant_id = "capg_invalid"
+    g.root_grant_id = "capg_invalid"
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.EscalationDenied)
+}
+
+test "capability gate verifies supplied parent, ancestry and monotonic authority even after rehash" {
+    let chain = cgt_chain()?
+    let g = chain[2].clone()
+    let req = cgt_call(g)
+    req.parent_grant = .Some(chain[0].clone())
+    assert cgt_eval(req).error == .Some(CapabilityGateError.EscalationDenied)
+    let p = chain[1].clone()
+    p.grant_digest_hex = "broken"
+    req.parent_grant = .Some(p)
+    assert cgt_eval(req).error == .Some(CapabilityGateError.InvalidGrantSignature)
+    req.parent_grant = .Some(chain[1].clone())
+    g.allowed_ops = ["forecast", "history"]
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    req.grant = .Some(g.clone())
+    assert cgt_eval(req).error == .Some(CapabilityGateError.EscalationDenied)
+    g.allowed_ops = ["forecast"]
+    g.max_delegation_hops = 255u8
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.EscalationDenied)
+    g.max_delegation_hops = 3u8
+    g.ancestor_chain = []
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.InvalidGrantSignature)
+    g.grant_digest_hex = compute_grant_digest_hex(g)
+    assert cgt_eval(cgt_call(g)).error == .Some(CapabilityGateError.EscalationDenied)
+}
+
+test "capability gate root and intermediate revocations affect exactly their subtrees" {
+    let chain = cgt_chain()?
+    let levels: Vec<u64> = [0, 2]
+    for level in levels {
+        let tomb = revoke_grant(chain[level].grant_id, "did:ce:weather", "Access withdrawn", 200)?
+        assert tomb.tombstone_cid.starts_with("blake3:") && tomb.tombstone_cid.len() == 71
+        assert tomb == revoke_grant(chain[level].grant_id, "did:ce:weather", "Access withdrawn", 200)?
+        let revoked: Vec<RevocationTombstone> = [tomb.clone()]
+        for i in 0..chain.len() {
+            let req = cgt_call(chain[i])
+            let decision = evaluate_gated_call(req, cgt_policy(), revoked)
+            let applied = apply_revocation_to_grant(chain[i], tomb)
+            assert verify_grant_digest(applied)
+            assert applied.revoked == (i >= level)
+            assert is_grant_revoked_in_set(chain[i], revoked) == (i >= level)
+            if i >= level {
+                assert decision.status_code == 410 && !decision.allowed
+                assert decision.buy_offer.is_none()
+                assert decision.error == .Some(CapabilityGateError.CapabilityRevoked { revoked_grant_id: tomb.grant_id.clone() })
+                assert cgt_eval(cgt_call(applied)).status_code == 410
+            } else {
+                assert decision.allowed
+            }
+        }
+        let next = cgt_delegate(chain[3], "did:ce:downstream")
+        assert (try delegate_purchased_grant(next, revoked)) == .Err(CapabilityGateError.CapabilityRevoked { revoked_grant_id: tomb.grant_id.clone() })
+    }
+    let req = cgt_call(chain[1])
+    let parent = chain[0].clone()
+    parent.revoked = true
+    req.parent_grant = .Some(parent)
+    assert cgt_eval(req).status_code == 410
+    let leak = "sk-"
+    assert (try revoke_grant(chain[0].grant_id, "did:ce:weather", "${leak}proj-secret123", 200)) == .Err(CapabilityGateError.SecretOrLoopbackRejected)
+}
+
+test "capability gate rejects unsafe URI and operation inputs before a 402" {
+    let leak = "sk-"
+    let invalid: Vec<str> = [
+        "http://127.0.0.1:7780/op", "https://example.com/op", "ce://localhost/op", "ce://127.0.0.1/op",
+        "ce://svc/../etc/passwd", "ce://svc/${leak}proj-secret123", "ce://169.254.169.254/latest",
+        "file:///etc/passwd", "ce://10.1.2.3/op", "ce://172.16.0.1/op", "ce://172.31.255.255/op",
+        "ce://192.168.10.1/op", "ce://10.1.2.3@a1b2c3d4e5f60708/op", "ce://0177.0.0.1/op",
+        "ce://0x7f.0.0.1/op", "ce://svc/%2e%2e/op", "ce://svc/forecast?x=1", "ce://svc/a/forecast",
+    ]
+    let req = cgt_anonymous()
+    req.requested_op = "op"
+    for i in 0..invalid.len() {
+        req.target_uri = invalid[i].clone()
+        let decision = cgt_eval(req)
+        assert !decision.allowed && decision.status_code == 400
+        assert decision.decision_kind == GatedCallDecisionKind.Denied
+        assert decision.buy_offer.is_none()
+    }
+    let clean = cgt_anonymous()
+    assert cgt_eval(clean).status_code == 402
+    clean.requested_op = "history"
+    assert cgt_eval(clean).status_code == 400
+    clean.requested_op = ""
+    assert cgt_eval(clean).status_code == 400
+    clean.requested_op = "forecast"
+    clean.target_uri = "ce://weather/forecast"
+    assert cgt_eval(clean).status_code == 403
+    assert cgt_eval(clean).buy_offer.is_none()
+    clean.caller_did = "did:other:buyer"
+    assert cgt_eval(clean).error == .Some(CapabilityGateError.InvalidDid)
+    clean.caller_did = "did:ce:${leak}proj-secret123"
+    assert cgt_eval(clean).status_code == 400
+}
+
+test "capability gate malformed policies never generate payment offers" {
+    let empty: Vec<RevocationTombstone> = []
+    let req = cgt_anonymous()
+    let policy = cgt_policy()
+    policy.slug = "../weather"
+    assert evaluate_gated_call(req, policy, empty).error == .Some(CapabilityGateError.InvalidPolicy)
+    policy = cgt_policy()
+    policy.target_base_uri = "ce://192.168.1.2"
+    assert evaluate_gated_call(req, policy, empty).error == .Some(CapabilityGateError.InvalidPolicy)
+    policy = cgt_policy()
+    policy.market_listing_id = ""
+    assert evaluate_gated_call(req, policy, empty).status_code == 400
+    policy = cgt_policy()
+    policy.seller_did = "did:ce:"
+    assert evaluate_gated_call(req, policy, empty).status_code == 400
+    policy = cgt_policy()
+    policy.included_calls = 0
+    assert evaluate_gated_call(req, policy, empty).status_code == 400
+    policy = cgt_policy()
+    policy.ttl_ms = 0
+    assert evaluate_gated_call(req, policy, empty).status_code == 400
+    policy = cgt_policy()
+    policy.default_allowed_ops = []
+    assert evaluate_gated_call(req, policy, empty).status_code == 400
+    policy.default_allowed_ops = ["forecast", "../admin"]
+    assert evaluate_gated_call(req, policy, empty).buy_offer.is_none()
+}
+
+test "capability gate expires at the exact boundary, offers renewal and denies self-purchase" {
+    let purchase = cgt_purchase()
+    let minted = purchase_and_mint_grant(purchase)?
+    let req = cgt_call(minted.grant)
+    req.now_ms = minted.grant.expires_at_ms - 1
+    assert cgt_eval(req).allowed
+    req.now_ms += 1
+    let decision = cgt_eval(req)
+    assert !decision.allowed && decision.status_code == 403
+    assert decision.error == .Some(CapabilityGateError.ExpiredGrant)
+    assert decision.buy_offer == .Some(build_buy_offer(purchase.policy, req.target_uri, req.requested_op))
+    let meter = cgt_meter(minted.grant)
+    meter.now_ms = req.now_ms
+    assert (try meter_call(meter)) == .Err(CapabilityGateError.ExpiredGrant)
+    purchase.buyer_did = "did:ce:WEATHER"
+    assert (try purchase_and_mint_grant(purchase)) == .Err(CapabilityGateError.SelfPurchaseRejected)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cgt_scope(parent: CeScope, child: CeScope) -> bool {
+    is_scope_attenuation_allowed(parent, child)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cgt_amounts(gross: i64, creator: i64, host: i64, treasury: i64) -> MeteredSplitAmounts fails { CapabilityGateError } {
+    compute_metered_split_amounts(gross, creator, host, treasury)?
+}
+
+test "capability gate scope lattice keeps public separate with no heap allocations" {
+    let scopes: Vec<CeScope> = [
+        CeScope.OwnerPrivate, CeScope.OrgInternal, CeScope.DeviceLocal, CeScope.CapabilityGated, CeScope.Public,
+    ]
+    for i in 0..scopes.len() {
+        for j in 0..scopes.len() {
+            let expected = i == j || (i == 0 && j < 4) || ((i == 1 || i == 2) && j == 3)
+            assert cgt_scope(scopes[i], scopes[j]) == expected
+        }
+    }
+}
+
+test "capability gate zero-heap split conserves through i64 MAX with creator remainder" {
+    let values: Vec<i64> = [0, 1, 7, 13, 999999999, std.i64.MAX]
+    for i in 0..values.len() {
+        let gross = values[i]
+        let amounts = cgt_amounts(gross, 7000, 2000, 1000)?
+        let settlement = settle_metered_split(
+            gross, RealMoneyCurrency.Kes, "did:ce:creator", "did:ce:host", "did:ce:treasury", 7000, 2000, 1000,
+        )?
+        assert amounts.gross_minor == gross && settlement.gross_minor == gross
+        assert amounts.creator_minor + amounts.host_minor + amounts.treasury_minor == gross
+        assert amounts.host_minor == gross / 5 && amounts.treasury_minor == gross / 10
+        assert amounts.remainder_to_creator_minor >= 0 && amounts.remainder_to_creator_minor <= 2
+        assert settlement.creator_minor == amounts.creator_minor
+        assert settlement.host_minor == amounts.host_minor
+        assert settlement.treasury_minor == amounts.treasury_minor
+        assert settlement.remainder_to_creator_minor == amounts.remainder_to_creator_minor
+        assert settlement.settlement_cid.starts_with("blake3:") && settlement.settlement_cid.len() == 71
+    }
+    let tiny = cgt_amounts(1, 7000, 2000, 1000)?
+    assert tiny.creator_minor == 1 && tiny.remainder_to_creator_minor == 1
+    let two = cgt_amounts(2, 3334, 3333, 3333)?
+    assert two.creator_minor == 2 && two.remainder_to_creator_minor == 2
+    let full = cgt_amounts(std.i64.MAX, 0, 10000, 0)?
+    assert full.host_minor == std.i64.MAX && full.creator_minor == 0 && full.treasury_minor == 0
+    assert (try cgt_amounts(-1, 7000, 2000, 1000)) == .Err(CapabilityGateError.InvalidInput)
+    assert (try cgt_amounts(0, 6999, 2000, 1000)) == .Err(CapabilityGateError.InvalidSplitBps)
+    assert (try cgt_amounts(7, 7000, -1, 3001)) == .Err(CapabilityGateError.InvalidSplitBps)
+    assert (try cgt_amounts(7, std.i64.MAX, 1, 0)) == .Err(CapabilityGateError.InvalidSplitBps)
+}
+
+test "capability gate FFI JSON exports mirror purchase, evaluation, metering and revocation" {
+    let purchase = cgt_purchase()
+    let minted = purchase_and_mint_grant(purchase)?
+    assert cmc_purchase_mint_grant_json(std.bytes.of_str(std.json.encode(purchase))) == 200
+    purchase.owner_sig_ref = .None
+    assert cmc_purchase_mint_grant_json(std.bytes.of_str(std.json.encode(purchase))) == 403
+    purchase.quantity_packs = 0
+    assert cmc_purchase_mint_grant_json(std.bytes.of_str(std.json.encode(purchase))) == 400
+
+    let payload = FfiEvaluateGatedCallPayload {
+        request: cgt_anonymous(),
+        policy: cgt_policy(),
+        revocations: [],
+    }
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 402
+    payload.request = cgt_call(minted.grant)
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 200
+    payload.request.caller_did = "did:ce:another"
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 403
+    payload.request = cgt_call(minted.grant)
+    payload.request.requested_calls = 0
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 400
+
+    let meter = cgt_meter(minted.grant)
+    assert cmc_meter_capability_call_json(std.bytes.of_str(std.json.encode(meter))) == 200
+    meter.call_units = 0
+    assert cmc_meter_capability_call_json(std.bytes.of_str(std.json.encode(meter))) == 400
+    meter.call_units = 4
+    assert cmc_meter_capability_call_json(std.bytes.of_str(std.json.encode(meter))) == 403
+    meter.call_units = 3
+    let spent = meter_call(meter)?
+    meter.grant = spent.updated_grant
+    meter.call_units = 1
+    assert cmc_meter_capability_call_json(std.bytes.of_str(std.json.encode(meter))) == 429
+    payload.request = cgt_call(meter.grant)
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 429
+
+    let revoke = RevokeGrantRequest {
+        grant_id: minted.grant.grant_id.clone(),
+        revoked_by_did: "did:ce:weather",
+        reason: "Policy withdrawn",
+        revoked_at_ms: 200,
+    }
+    assert cmc_revoke_capability_grant_json(std.bytes.of_str(std.json.encode(revoke))) == 200
+    let tomb = revoke_grant(revoke.grant_id, revoke.revoked_by_did, revoke.reason, revoke.revoked_at_ms)?
+    revoke.reason = ""
+    assert cmc_revoke_capability_grant_json(std.bytes.of_str(std.json.encode(revoke))) == 400
+    // A revocation wins over exhausted quota.
+    payload.revocations = [tomb.clone()]
+    meter.revocations = [tomb]
+    assert cmc_evaluate_gated_call_json(std.bytes.of_str(std.json.encode(payload))) == 410
+    assert cmc_meter_capability_call_json(std.bytes.of_str(std.json.encode(meter))) == 410
+}
+
+test "capability gate all four exports reject invalid UTF-8 and malformed JSON" {
+    let bad: [u8; 2] = [0xffu8, 0xfeu8]
+    let malformed = std.bytes.of_str("{bad-json")
+    assert cmc_evaluate_gated_call_json(bad) == 100
+    assert cmc_purchase_mint_grant_json(bad) == 100
+    assert cmc_meter_capability_call_json(bad) == 100
+    assert cmc_revoke_capability_grant_json(bad) == 100
+    assert cmc_evaluate_gated_call_json(malformed) == 101
+    assert cmc_purchase_mint_grant_json(malformed) == 101
+    assert cmc_meter_capability_call_json(malformed) == 101
+    assert cmc_revoke_capability_grant_json(malformed) == 101
+}

@@ -1,7 +1,11 @@
 //! Drop-in safe Rust FFI bindings for `libce_market_commerce.a` (built by `blood 0.0.26`).
 //!
-//! ABI matches `ce_market_commerce` v0.4.0 `@export("cmc_*")` symbols built with:
+//! ABI matches `ce_market_commerce` v0.8.0 `@export("cmc_*")` symbols built with:
 //! `blood build ce_market_commerce --release --opt 3 --emit staticlib --emit-header include/ce_market_commerce.h`
+//!
+//! The four capability gate wrappers return status only. Only 200 means success.
+//! Invalid UTF-8 returns 100 and invalid JSON returns 101. The host authenticates
+//! callers and grant provenance and persists quota changes and revocations.
 
 /// Maximum valid fee rate in basis points (100.00%).
 pub const MAX_FEE_BPS: u64 = 10_000;
@@ -60,6 +64,10 @@ unsafe extern "C" {
         owner_sig_ref_len: usize,
     ) -> u8;
     pub fn cmc_submission_readiness_score(flags: u32) -> u32;
+    pub fn cmc_evaluate_gated_call_json(payload_ptr: *const u8, payload_len: usize) -> u32;
+    pub fn cmc_purchase_mint_grant_json(payload_ptr: *const u8, payload_len: usize) -> u32;
+    pub fn cmc_meter_capability_call_json(payload_ptr: *const u8, payload_len: usize) -> u32;
+    pub fn cmc_revoke_capability_grant_json(payload_ptr: *const u8, payload_len: usize) -> u32;
 
     pub fn blood_last_trap_code() -> i32;
 }
@@ -233,6 +241,34 @@ pub fn promote_staged_submission(state: u8, owner_sig_ref: &str) -> bool {
 pub fn submission_readiness_score(flags: u32) -> Option<u32> {
     let score = unsafe { cmc_submission_readiness_score(flags) };
     if score == u32::MAX { None } else { Some(score) }
+}
+
+/// Evaluate an `FfiEvaluateGatedCallPayload` and return its gate status.
+#[inline]
+pub fn evaluate_gated_call_json(payload: &str) -> u32 {
+    let (ptr, len) = slice_ptr(payload.as_bytes());
+    unsafe { cmc_evaluate_gated_call_json(ptr, len) }
+}
+
+/// Check a `PurchaseCapabilityRequest` including the Pay reference when required.
+#[inline]
+pub fn purchase_mint_grant_json(payload: &str) -> u32 {
+    let (ptr, len) = slice_ptr(payload.as_bytes());
+    unsafe { cmc_purchase_mint_grant_json(ptr, len) }
+}
+
+/// Check a `MeterCallRequest` against the supplied quota and revocations.
+#[inline]
+pub fn meter_capability_call_json(payload: &str) -> u32 {
+    let (ptr, len) = slice_ptr(payload.as_bytes());
+    unsafe { cmc_meter_capability_call_json(ptr, len) }
+}
+
+/// Check whether a `RevokeGrantRequest` produces a valid tombstone.
+#[inline]
+pub fn revoke_capability_grant_json(payload: &str) -> u32 {
+    let (ptr, len) = slice_ptr(payload.as_bytes());
+    unsafe { cmc_revoke_capability_grant_json(ptr, len) }
 }
 
 /// Return the last Blood runtime trap code on the current thread (`0` = no trap).

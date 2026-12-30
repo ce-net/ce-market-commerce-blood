@@ -2,6 +2,25 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.8.0] - 2026-12-30
+
+### Added - Pure Blood `0.0.26` `CE-GATED-INTERNET-1.0` Pay-to-Call Capability Access Protocol
+- **`src/capability_gate.blood`** (`caps: []`, zero floats, checked `i64` minor units, `@budget(max_heap_allocs: 0)` verified hot helpers):
+  - **Fail-Closed `ce://` Call Evaluator (`evaluate_gated_call`, `build_buy_offer`)**: Validates `CapabilityListingPolicy`, caller DID (`did:ce:...`), target `ce://<slug>[/<op>]` / `@pub16` DID-suffixed URI (failing closed with `400` on loopback, RFC1918/link-local/numeric IPv4/octal/hex hosts, `http://`/`https://`, `file://`, path traversal `..`, and 10-family secrets before ever emitting a `402` offer), deterministic length-prefixed BLAKE3 certificate digest (`compute_grant_digest_hex`, `verify_grant_digest`), revocation tombstones (`410 CapabilityRevoked`), hop count (`<= 5`), monotonic parent-chain attenuation, `CE-SCOPE-20` scope lattice (`is_scope_attenuation_allowed`, keeping `Public` strictly disjoint from private/gated scopes), expiration (`403 ExpiredGrant` with renewal offer), and quota (`429 QuotaExhausted` with top-up offer). Unauthenticated valid calls return structured **`402 CapabilityPaymentRequired`** (`BuyOfferEnvelope`) pointing directly to `ce://market/buy/<slug>` across `PerCall`, `CallPack`, `Subscription`, and `ComputeMetered` pricing models.
+  - **Purchase-to-Capability Minting (`purchase_and_mint_grant`)**: Blocks self-purchase, enforces checked `i64`/`u64` totals, and enforces the hardware `Pay` passkey lock (`403 PasskeyRequired { approve_uri: "ce://approve" }`) whenever real escrow release is requested or total spend exceeds `autonomous_spend_cap_minor` (rejecting empty, bot/agent-spoofed, or malformed references), minting deterministic BLAKE3-signed `PurchasedCapabilityGrant` certificates (`capg_<16-hex>`, `blake3:<64-hex>`).
+  - **5-Hop Attenuated Sub-Delegation (`delegate_purchased_grant`)**: Lets buyers or parent agents sub-delegate strictly narrower slices (`allowed_ops` subset, `delegated_calls <= parent.remaining_calls`, `expires_at_ms <= parent.expires_at_ms`, narrower/equal `CE-SCOPE-20` scope, `child_max_hops <= parent.max_delegation_hops - 1`), conserving total call budget by debiting the parent grant and failing closed with `EscalationDenied` on the 6th hop or any widening attempt.
+  - **Scale Metering, Instant Cascading Revocation & Checked 3-Way Revenue Split (`meter_call`, `revoke_grant`, `is_grant_revoked_in_set`, `apply_revocation_to_grant`, `compute_metered_split_amounts`, `settle_metered_split`)**: Per-call budget decrement (`429 QuotaExhausted` at `0`), instant cascading revocation across root + intermediate + leaf descendants (`410 CapabilityRevoked` via immutable `ancestor_chain`), and overflow-safe checked `i64` 3-way split (creator / host node / open protocol treasury, exact `creator + host + treasury == gross` across `0..=i64::MAX` with creator remainder and zero heap allocations).
+- **`src/ffi.blood` & `bindings/ce_market_commerce.rs`**:
+  - Added 4 fail-closed C-ABI JSON exports (`cmc_evaluate_gated_call_json`, `cmc_purchase_mint_grant_json`, `cmc_meter_capability_call_json`, `cmc_revoke_capability_grant_json`) and matching safe Rust wrappers (`18` total `cmc_*` exports verified in `libce_market_commerce.a`).
+- **`src/capability_gate_tests.blood` & `src/social_commerce_tests.blood`**:
+  - Added 19 comprehensive unit & adversarial VM tests (including `@budget(max_heap_allocs: 0)` zero-alloc verification wrappers) bringing the full suite from `48/48` to **`67/67 PASS`** with `0` `blood lint` findings.
+  - Release staticlib verified on admitted Linux worker `debian` (`blood build ce_market_commerce --release --opt 3 --emit staticlib`): `libce_market_commerce.a` (`1.9M`, SHA-256 `5a3e665bdeafa017dfb36e66a98bfbf43d5069ab8a5ce23bd64ddfa5358fcb8d`).
+- **`package.blood` & `src/lib.blood`**: Bumped canonical version to `0.8.0`.
+
+### Rollback Target
+- Previous verified tag/commit: `v0.7.1` (`17a3fae`)
+- Exact rollback command: `git checkout v0.7.1` (verified in detached worktree on `debian`: `blood check` ok, `48/48` VM tests passing, `0` lint findings)
+
 ## [0.7.1] - 2026-12-30
 
 ### Added — Pure Blood `0.0.26` `/submit/` Read-Only Auto-Verifier & Passkey-Gated Staging Queue (Spec v1.1)

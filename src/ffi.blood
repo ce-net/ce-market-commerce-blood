@@ -234,3 +234,62 @@ pub fn cmc_promote_staged_submission(state: u8, owner_sig_ref: [u8]) -> u8 {
 pub fn cmc_submission_readiness_score(flags: u32) -> u32 {
     compute_submission_readiness_score(flags)
 }
+
+// Status-only gate exports. The host supplies authenticated state and commits transitions.
+// Only 200 indicates success. Invalid UTF-8 returns 100 and malformed JSON returns 101.
+@export("cmc_evaluate_gated_call_json")
+pub fn cmc_evaluate_gated_call_json(payload: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => return 100
+    }
+    let data = std.json.decode<FfiEvaluateGatedCallPayload>(s) catch {
+        std.json.Bad { .. } => return 101
+    }
+    let decision = evaluate_gated_call(data.request, data.policy, data.revocations.view_of())
+    decision.status_code
+}
+
+@export("cmc_purchase_mint_grant_json")
+pub fn cmc_purchase_mint_grant_json(payload: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => return 100
+    }
+    let req = std.json.decode<PurchaseCapabilityRequest>(s) catch {
+        std.json.Bad { .. } => return 101
+    }
+    let result = try purchase_and_mint_grant(req)
+    match result {
+        .Ok(_) => CAP_STATUS_ALLOW,
+        .Err(e) => capability_gate_error_status_code(e),
+    }
+}
+
+@export("cmc_meter_capability_call_json")
+pub fn cmc_meter_capability_call_json(payload: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => return 100
+    }
+    let req = std.json.decode<MeterCallRequest>(s) catch {
+        std.json.Bad { .. } => return 101
+    }
+    let result = try meter_call(req)
+    match result {
+        .Ok(_) => CAP_STATUS_ALLOW,
+        .Err(e) => capability_gate_error_status_code(e),
+    }
+}
+
+@export("cmc_revoke_capability_grant_json")
+pub fn cmc_revoke_capability_grant_json(payload: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => return 100
+    }
+    let req = std.json.decode<RevokeGrantRequest>(s) catch {
+        std.json.Bad { .. } => return 101
+    }
+    let result = try revoke_grant(req.grant_id, req.revoked_by_did, req.reason, req.revoked_at_ms)
+    match result {
+        .Ok(_) => CAP_STATUS_ALLOW,
+        .Err(e) => capability_gate_error_status_code(e),
+    }
+}

@@ -1,6 +1,6 @@
 namespace ce_market_commerce
 
-// Top-level protocol metadata and capability manifest for `ce_market_commerce` v0.7.1.
+// Top-level protocol metadata and capability manifest for `ce_market_commerce` v0.8.0.
 // All modules in `src/` share `namespace ce_market_commerce`:
 // - `money.blood`            : Checked integer minor-unit USD/KES/EUR add/sub/mul, CurrencyMismatch & bps fee split (P09-01)
 // - `listing.blood`          : Core listing invariants, universal ListingKind/ListingVisibility, B2B BundleTier (P09-17), `@pub16` DID-suffixed `ce://` URI validation
@@ -15,9 +15,10 @@ namespace ce_market_commerce
 // - `threads.blood`          : Social threads, RFQs, bounties, bids, tombstones & secret scrubber
 // - `supply_chain.blood`     : 6-stage logistics tracker, stack bundles, 3-of-5 arbitration & agent RFQ staging
 // - `submit_verifier.blood`  : `/submit/` read-only auto-verifier (Spec v1.1), 10-family secret/loopback/RFC-2606 denial, SpeakerProvenance, `/deals/` perks & decoupled passkey-gated staging queue
+// - `capability_gate.blood`  : CE-GATED-INTERNET-1.0 pay-to-call offers, grants, delegation, metering, revocation and settlement
 // - `ffi.blood`              : Fail-closed C-ABI `cmc_*` exports
 
-pub const PROTOCOL_VERSION: str = "0.7.1"
+pub const PROTOCOL_VERSION: str = "0.8.0"
 pub const SOCIAL_COMMERCE_FEATURE_COUNT: u32 = 14
 
 /// Capability descriptor enumerating the 14 fail-closed social-commerce protocol features.
