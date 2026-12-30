@@ -159,6 +159,10 @@ pub fn bridge_from_listing_kind(kind: ListingKind) -> MarketVertical {
         ListingKind.Service => MarketVertical.Service,
         ListingKind.Compute => MarketVertical.Compute,
         ListingKind.Hardware => MarketVertical.Hardware,
+        ListingKind.Software => MarketVertical.Software,
+        ListingKind.Bundle => MarketVertical.Bundle,
+        ListingKind.Data => MarketVertical.Data,
+        ListingKind.AiSystem => MarketVertical.AISystem,
     }
 }
 

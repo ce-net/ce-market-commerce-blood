@@ -1,0 +1,453 @@
+namespace ce_market_commerce
+
+// Software bundles, visibility/org access control, and cross-device install tracking
+// for ce://market and ce-net.com/market.
+
+@derive(Copy, Eq, std.Json)
+pub enum InstallStatus {
+    Installed,
+    Running,
+    Stopped,
+    Outdated,
+    Failed,
+    Removed,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum TrackerError {
+    EmptyBundleId,
+    EmptyBundleTitle,
+    EmptyBundlePackages,
+    InvalidSlug,
+    DuplicatePackageSlug,
+    EmptyOrgId,
+    EmptyOwnerDeviceId,
+    EmptyDeviceId,
+    EmptyVersion,
+    InvalidSha256,
+    InvalidLaunchUnit,
+    EmptyListingField,
+    ZeroCommercialPrice,
+    InvalidCapabilityUri,
+}
+
+@derive(Eq, std.Json)
+pub struct SoftwareBundle {
+    pub id: str,
+    pub title: str,
+    pub version: str,
+    pub visibility: ListingVisibility,
+    pub org_id: str,
+    pub owner_device_id: str,
+    pub packages: Vec<str>,
+    pub capability_uri: str,
+}
+
+@derive(Eq, std.Json)
+pub struct InstalledSoftwareRecord {
+    pub device_id: str,
+    pub slug: str,
+    pub version: str,
+    pub sha256: str,
+    pub launch_unit: str,
+    pub status: InstallStatus,
+    pub installed_at_s: u64,
+}
+
+priv fn is_slug_byte(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_upper = b >= 65 && b <= 90
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_upper || is_digit || b == 45 || b == 95 || b == 46
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    let is_digit = b >= 48 && b <= 57
+    let is_lower = b >= 97 && b <= 102
+    let is_upper = b >= 65 && b <= 70
+    is_digit || is_lower || is_upper
+}
+
+/// Validates a canonical package or bundle slug (ASCII alphanumeric, `-`, `_`, `.`;
+/// no control chars, whitespace, leading/trailing `.` or `-`, or `..`).
+pub fn is_valid_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == 46 || first == 45 || last == 46 || last == 45 {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_slug_byte(b) {
+            return false
+        }
+        if b == 46 && prev_dot {
+            return false
+        }
+        prev_dot = b == 46
+    }
+    true
+}
+
+/// Validates a 64-character hex SHA-256 digest.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_clean_nonempty(s: str) -> bool {
+    !s.trim().is_empty() && !has_ctrl_char(s)
+}
+
+priv fn clone_scoped_listing(entry: ScopedListing) -> ScopedListing {
+    ScopedListing {
+        listing: clone_listing(entry.listing),
+        visibility: entry.visibility,
+        org_id: entry.org_id.clone(),
+        owner_device_id: entry.owner_device_id.clone(),
+    }
+}
+
+priv fn clone_install_record(r: InstalledSoftwareRecord) -> InstalledSoftwareRecord {
+    InstalledSoftwareRecord {
+        device_id: r.device_id.clone(),
+        slug: r.slug.clone(),
+        version: r.version.clone(),
+        sha256: r.sha256.clone(),
+        launch_unit: r.launch_unit.clone(),
+        status: r.status,
+        installed_at_s: r.installed_at_s,
+    }
+}
+
+/// Fail-closed validation for a scoped marketplace listing across all 4 visibility tiers.
+/// Free listings (`price_minor == 0`) are permitted for `PublicOpenSource`, `OrgInternal`, and
+/// `DevicePrivate`, while `PublicCommercial` requires `price_minor > 0`.
+pub fn validate_scoped_listing(entry: ScopedListing) fails { TrackerError } {
+    if !is_clean_nonempty(entry.listing.id) || !is_clean_nonempty(entry.listing.title) || !is_clean_nonempty(entry.listing.seller_id) {
+        fail .EmptyListingField
+    }
+    if entry.visibility is ListingVisibility.PublicCommercial {
+        if entry.listing.price_minor == 0 {
+            fail .ZeroCommercialPrice
+        }
+    }
+    if entry.visibility is ListingVisibility.OrgInternal {
+        if !is_clean_nonempty(entry.org_id) {
+            fail .EmptyOrgId
+        }
+    }
+    if entry.visibility is ListingVisibility.DevicePrivate {
+        if !is_clean_nonempty(entry.owner_device_id) {
+            fail .EmptyOwnerDeviceId
+        }
+    }
+    if entry.listing.kind is ListingKind.Capability {
+        if !is_valid_ce_uri(entry.listing.capability_uri) {
+            fail .InvalidCapabilityUri
+        }
+    } else if !entry.listing.capability_uri.is_empty() {
+        if !is_valid_ce_uri(entry.listing.capability_uri) {
+            fail .InvalidCapabilityUri
+        }
+    }
+}
+
+/// Fail-closed org and visibility access check for a scoped marketplace listing.
+/// - Inactive listings are always denied.
+/// - `PublicOpenSource` and `PublicCommercial` are accessible to any viewer.
+/// - `OrgInternal` requires matching non-empty `org_id` and `viewer_org_id` (case-insensitive, trimmed, no control chars).
+/// - `DevicePrivate` is denied for org-level viewer checks (use `can_device_access_listing` with device identity).
+pub fn can_access_listing(listing: ScopedListing, viewer_org_id: str) -> bool {
+    if !listing.listing.active {
+        return false
+    }
+    match listing.visibility {
+        ListingVisibility.PublicOpenSource => true,
+        ListingVisibility.PublicCommercial => true,
+        ListingVisibility.OrgInternal => {
+            if !is_clean_nonempty(listing.org_id) || !is_clean_nonempty(viewer_org_id) {
+                return false
+            }
+            ascii_lower(listing.org_id.trim()) == ascii_lower(viewer_org_id.trim())
+        }
+        ListingVisibility.DevicePrivate => false,
+    }
+}
+
+/// Fail-closed device-aware access check for a scoped marketplace listing.
+/// Grants `DevicePrivate` only to its exact owning device ID (case-insensitive, trimmed, no control chars).
+pub fn can_device_access_listing(listing: ScopedListing, viewer_org_id: str, viewer_device_id: str) -> bool {
+    if !listing.listing.active {
+        return false
+    }
+    if listing.visibility is ListingVisibility.DevicePrivate {
+        if !is_clean_nonempty(listing.owner_device_id) || !is_clean_nonempty(viewer_device_id) {
+            return false
+        }
+        return ascii_lower(listing.owner_device_id.trim()) == ascii_lower(viewer_device_id.trim())
+    }
+    can_access_listing(listing, viewer_org_id)
+}
+
+/// Filters scoped listings to those visible to `viewer_org_id`, preserving input order.
+pub fn filter_accessible_listings(entries: [ScopedListing], viewer_org_id: str) -> Vec<ScopedListing> {
+    let out: Vec<ScopedListing> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let item: view ScopedListing = entries[i]
+        if can_access_listing(item, viewer_org_id) {
+            out.push(clone_scoped_listing(item))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Fail-closed validation for a `SoftwareBundle` manifest.
+pub fn validate_bundle(bundle: SoftwareBundle) fails { TrackerError } {
+    if !is_valid_slug(bundle.id) {
+        fail .EmptyBundleId
+    }
+    if !is_clean_nonempty(bundle.title) {
+        fail .EmptyBundleTitle
+    }
+    if !is_clean_nonempty(bundle.version) {
+        fail .EmptyVersion
+    }
+    if bundle.packages.is_empty() {
+        fail .EmptyBundlePackages
+    }
+    if bundle.visibility is ListingVisibility.OrgInternal {
+        if !is_clean_nonempty(bundle.org_id) {
+            fail .EmptyOrgId
+        }
+    }
+    if bundle.visibility is ListingVisibility.DevicePrivate {
+        if !is_clean_nonempty(bundle.owner_device_id) {
+            fail .EmptyOwnerDeviceId
+        }
+    }
+    if !bundle.capability_uri.is_empty() {
+        if !is_valid_ce_uri(bundle.capability_uri) {
+            fail .InvalidCapabilityUri
+        }
+    }
+    for i in 0..bundle.packages.len() {
+        let slug = bundle.packages[i]
+        if !is_valid_slug(slug) {
+            fail .InvalidSlug
+        }
+        let slug_low = ascii_lower(slug)
+        for j in 0..i {
+            if ascii_lower(bundle.packages[j]) == slug_low {
+                fail .DuplicatePackageSlug
+            }
+        }
+    }
+}
+
+/// Fail-closed org/visibility access check for a `SoftwareBundle`.
+pub fn can_access_bundle(bundle: SoftwareBundle, viewer_org_id: str) -> bool {
+    match bundle.visibility {
+        ListingVisibility.PublicOpenSource => true,
+        ListingVisibility.PublicCommercial => true,
+        ListingVisibility.OrgInternal => {
+            if !is_clean_nonempty(bundle.org_id) || !is_clean_nonempty(viewer_org_id) {
+                return false
+            }
+            ascii_lower(bundle.org_id.trim()) == ascii_lower(viewer_org_id.trim())
+        }
+        ListingVisibility.DevicePrivate => false,
+    }
+}
+
+/// Fail-closed device-aware access check for a `SoftwareBundle`.
+pub fn can_device_access_bundle(bundle: SoftwareBundle, viewer_org_id: str, viewer_device_id: str) -> bool {
+    if bundle.visibility is ListingVisibility.DevicePrivate {
+        if !is_clean_nonempty(bundle.owner_device_id) || !is_clean_nonempty(viewer_device_id) {
+            return false
+        }
+        return ascii_lower(bundle.owner_device_id.trim()) == ascii_lower(viewer_device_id.trim())
+    }
+    can_access_bundle(bundle, viewer_org_id)
+}
+
+/// Fail-closed validation for an `InstalledSoftwareRecord`.
+pub fn validate_install_record(rec: InstalledSoftwareRecord) fails { TrackerError } {
+    if !is_clean_nonempty(rec.device_id) {
+        fail .EmptyDeviceId
+    }
+    if !is_valid_slug(rec.slug) {
+        fail .InvalidSlug
+    }
+    if !is_clean_nonempty(rec.version) {
+        fail .EmptyVersion
+    }
+    if !is_valid_sha256_hex(rec.sha256) {
+        fail .InvalidSha256
+    }
+    if !(rec.status is InstallStatus.Removed) {
+        if !is_clean_nonempty(rec.launch_unit) {
+            fail .InvalidLaunchUnit
+        }
+    } else if has_ctrl_char(rec.launch_unit) {
+        fail .InvalidLaunchUnit
+    }
+}
+
+/// Records (upserts) an installed software artifact for `(rec.device_id, rec.slug)` in the
+/// cross-device inventory. Fails closed on invalid fields or SHA-256 digest.
+pub fn record_install(
+    inventory: [InstalledSoftwareRecord],
+    rec: InstalledSoftwareRecord,
+) -> Vec<InstalledSoftwareRecord> fails { TrackerError } {
+    validate_install_record(rec)?
+    let target_dev = ascii_lower(rec.device_id.trim())
+    let target_slug = ascii_lower(rec.slug)
+    let out: Vec<InstalledSoftwareRecord> = []
+    let replaced = false
+    let i: u64 = 0u64
+    while i < inventory.len() {
+        let cur: view InstalledSoftwareRecord = inventory[i]
+        if ascii_lower(cur.device_id.trim()) == target_dev && ascii_lower(cur.slug) == target_slug {
+            if !replaced {
+                out.push(clone_install_record(rec))
+                replaced = true
+            }
+        } else {
+            out.push(clone_install_record(cur))
+        }
+        i += 1u64
+    }
+    if !replaced {
+        out.push(clone_install_record(rec))
+    }
+    out
+}
+
+/// Lists all tracked software records for a given `device_id`, sorted deterministically by `slug`.
+/// Fails closed (returns empty vector) on blank or control-character `device_id`.
+pub fn list_device_installs(
+    inventory: [InstalledSoftwareRecord],
+    device_id: str,
+) -> Vec<InstalledSoftwareRecord> {
+    let out: Vec<InstalledSoftwareRecord> = []
+    if !is_clean_nonempty(device_id) {
+        return out
+    }
+    let target_dev = ascii_lower(device_id.trim())
+    let i: u64 = 0u64
+    while i < inventory.len() {
+        let cur: view InstalledSoftwareRecord = inventory[i]
+        if ascii_lower(cur.device_id.trim()) == target_dev {
+            out.push(clone_install_record(cur))
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a.slug < b.slug {
+            Ordering.Less
+        } else if a.slug > b.slug {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+priv fn is_present_status(s: InstallStatus) -> bool {
+    match s {
+        InstallStatus.Installed => true,
+        InstallStatus.Running => true,
+        InstallStatus.Stopped => true,
+        InstallStatus.Outdated => false,
+        InstallStatus.Failed => false,
+        InstallStatus.Removed => false,
+    }
+}
+
+/// Computes the exact list of package slugs in `bundle` that are missing (or Outdated/Failed/Removed)
+/// on `device_id`, preserving bundle package order. Fails closed on invalid bundle or device ID.
+pub fn bundle_missing_packages(
+    bundle: SoftwareBundle,
+    inventory: [InstalledSoftwareRecord],
+    device_id: str,
+) -> Vec<str> fails { TrackerError } {
+    validate_bundle(bundle)?
+    if !is_clean_nonempty(device_id) {
+        fail .EmptyDeviceId
+    }
+    let target_dev = ascii_lower(device_id.trim())
+    let missing: Vec<str> = []
+    for p in 0..bundle.packages.len() {
+        let pkg = bundle.packages[p]
+        let pkg_low = ascii_lower(pkg)
+        let satisfied = false
+        let i: u64 = 0u64
+        while i < inventory.len() {
+            let cur: view InstalledSoftwareRecord = inventory[i]
+            if ascii_lower(cur.device_id.trim()) == target_dev
+                && ascii_lower(cur.slug) == pkg_low
+                && is_present_status(cur.status)
+            {
+                satisfied = true
+                break
+            }
+            i += 1u64
+        }
+        if !satisfied {
+            missing.push(pkg.clone())
+        }
+    }
+    missing
+}
+
+/// Returns sorted unique `device_id`s where `slug` is currently present (`Installed`, `Running`, or `Stopped`).
+pub fn devices_with_package(inventory: [InstalledSoftwareRecord], slug: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_valid_slug(slug) {
+        return out
+    }
+    let target_slug = ascii_lower(slug)
+    let i: u64 = 0u64
+    while i < inventory.len() {
+        let cur: view InstalledSoftwareRecord = inventory[i]
+        if ascii_lower(cur.slug) == target_slug && is_present_status(cur.status) {
+            let dev_low = ascii_lower(cur.device_id.trim())
+            let seen = for j in 0..out.len() {
+                if ascii_lower(out[j].trim()) == dev_low {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                out.push(cur.device_id.clone())
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}

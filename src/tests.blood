@@ -738,3 +738,638 @@ test "security audit: strict ce:// URI validation, case/whitespace self-buy bypa
     }
     assert match_compute_offer(offers, upper_self_req, 250).is_none()
 }
+
+test "P09-01: checked u64 and Money add/sub/mul overflow, underflow, and currency mismatch fail closed" {
+    // u64 checked add: boundary + overflow
+    assert checked_add_u64(0, 0)? == 0
+    assert checked_add_u64(std.u64.MAX, 0)? == std.u64.MAX
+    assert checked_add_u64(std.u64.MAX - 1, 1)? == std.u64.MAX
+    assert (try checked_add_u64(std.u64.MAX, 1)) == .Err(MoneyError.Overflow)
+    assert (try checked_add_u64(std.u64.MAX / 2 + 1, std.u64.MAX / 2 + 1)) == .Err(MoneyError.Overflow)
+
+    // u64 checked sub: boundary + underflow
+    assert checked_sub_u64(0, 0)? == 0
+    assert checked_sub_u64(std.u64.MAX, std.u64.MAX)? == 0
+    assert checked_sub_u64(1000, 250)? == 750
+    assert (try checked_sub_u64(0, 1)) == .Err(MoneyError.Underflow)
+    assert (try checked_sub_u64(99, 100)) == .Err(MoneyError.Underflow)
+
+    // u64 checked mul: boundary + overflow
+    assert checked_mul_u64(0, std.u64.MAX)? == 0
+    assert checked_mul_u64(std.u64.MAX, 1)? == std.u64.MAX
+    assert (try checked_mul_u64(std.u64.MAX, 2)) == .Err(MoneyError.Overflow)
+    assert (try checked_mul_u64(4294967296, 4294967296)) == .Err(MoneyError.Overflow)
+
+    // Invalid bps fails closed
+    assert (try platform_fee_bps(10000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+    assert (try seller_payout_minor(10000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+
+    // Same-currency Money add/sub/mul across USD, KES, EUR
+    let currencies: [Currency; 3] = [Currency.Usd, Currency.Kes, Currency.Eur]
+    for c in currencies {
+        let a = Money { amount_minor: 15000, currency: c }
+        let b = Money { amount_minor: 4500, currency: c }
+        assert checked_add_money(a, b)? == Money { amount_minor: 19500, currency: c }
+        assert checked_sub_money(a, b)? == Money { amount_minor: 10500, currency: c }
+        assert checked_mul_money(b, 3)? == Money { amount_minor: 13500, currency: c }
+        assert (try checked_add_money(Money { amount_minor: std.u64.MAX, currency: c }, Money { amount_minor: 1, currency: c })) == .Err(MoneyError.Overflow)
+        assert (try checked_sub_money(b, a)) == .Err(MoneyError.Underflow)
+        assert (try checked_mul_money(Money { amount_minor: std.u64.MAX, currency: c }, 2)) == .Err(MoneyError.Overflow)
+    }
+
+    // Cross-currency arithmetic MUST fail closed with CurrencyMismatch (all 6 ordered pairs)
+    let usd = Money { amount_minor: 1000, currency: Currency.Usd }
+    let kes = Money { amount_minor: 1000, currency: Currency.Kes }
+    let eur = Money { amount_minor: 1000, currency: Currency.Eur }
+    assert (try checked_add_money(usd, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(kes, usd)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(usd, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(eur, usd)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(kes, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_add_money(eur, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(usd, kes)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(kes, eur)) == .Err(MoneyError.CurrencyMismatch)
+    assert (try checked_sub_money(eur, usd)) == .Err(MoneyError.CurrencyMismatch)
+}
+
+test "P09-17: B2B bundle pricing tiers apply best discount without overflow and fail closed" {
+    let listing = sample_service_listing(Currency.Eur) // 150000 minor EUR
+    let tiers: [BundleTier; 3] = [
+        BundleTier { min_qty: 5, discount_bps: 500 },   // 5% off at 5+
+        BundleTier { min_qty: 10, discount_bps: 1200 }, // 12% off at 10+
+        BundleTier { min_qty: 25, discount_bps: 2000 }, // 20% off at 25+
+    ]
+
+    // Qty 1: no tier matched -> full price
+    assert bundle_total_money(listing, 1, tiers)? == Money { amount_minor: 150000, currency: Currency.Eur }
+    // Qty 5: 5% off 750000 -> 712500
+    assert bundle_total_money(listing, 5, tiers)? == Money { amount_minor: 712500, currency: Currency.Eur }
+    // Qty 10: 12% off 1500000 -> 1320000
+    assert bundle_total_money(listing, 10, tiers)? == Money { amount_minor: 1320000, currency: Currency.Eur }
+    // Qty 25: 20% off 3750000 -> 3000000
+    assert bundle_total_money(listing, 25, tiers)? == Money { amount_minor: 3000000, currency: Currency.Eur }
+    // Unit price helper: 10% off 25000 -> 22500
+    assert bundle_unit_price_minor(25000, 1000)? == 22500
+
+    // Invalid discount_bps (>10000) fails closed
+    let bad_tiers: [BundleTier; 1] = [BundleTier { min_qty: 1, discount_bps: 10001 }]
+    assert (try bundle_total_money(listing, 5, bad_tiers)) == .Err(MoneyError.InvalidFeeBps)
+    assert (try bundle_unit_price_minor(25000, 10001)) == .Err(MoneyError.InvalidFeeBps)
+
+    // Overflow on qty * unit price fails closed
+    assert (try bundle_total_money(listing, std.u64.MAX, tiers)) == .Err(MoneyError.Overflow)
+}
+
+priv fn sample_sha256_a() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn sample_sha256_b() -> str {
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}
+
+test "all 8 ListingKind categories validate, filter, and JSON round-trip" {
+    let items: [Listing; 8] = [
+        Listing {
+            id: "sw-001",
+            title: "ce-scale Mesh Router",
+            seller_id: "ce-net",
+            kind: ListingKind.Software,
+            capability_uri: "ce://market/software/ce-scale",
+            price_minor: 100,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "bnd-001",
+            title: "ce-net Workstation Bundle",
+            seller_id: "ce-net",
+            kind: ListingKind.Bundle,
+            capability_uri: "ce://market/bundles/ce-net-workstation",
+            price_minor: 100,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "svc-002",
+            title: "CNC Milling Turnkey Service",
+            seller_id: "factory-sz",
+            kind: ListingKind.Service,
+            capability_uri: "",
+            price_minor: 45000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "data-001",
+            title: "Robotics Grasp Telemetry Dataset",
+            seller_id: "lab-01",
+            kind: ListingKind.Data,
+            capability_uri: "ce://data.market/datasets/grasp-v1",
+            price_minor: 20000,
+            currency: Currency.Eur,
+            active: true,
+        },
+        Listing {
+            id: "ai-001",
+            title: "Autonomous PCB DRC Agent",
+            seller_id: "agent-studio",
+            kind: ListingKind.AiSystem,
+            capability_uri: "ce://market/ai/pcb-drc-agent",
+            price_minor: 9900,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "cmp-002",
+            title: "H100 8-GPU Inference Slot",
+            seller_id: "compute-co",
+            kind: ListingKind.Compute,
+            capability_uri: "",
+            price_minor: 250000,
+            currency: Currency.Kes,
+            active: true,
+        },
+        Listing {
+            id: "cap-002",
+            title: "Capability Relay Endpoint",
+            seller_id: "relay-op",
+            kind: ListingKind.Capability,
+            capability_uri: "ce://relay/v1",
+            price_minor: 500,
+            currency: Currency.Usd,
+            active: true,
+        },
+        Listing {
+            id: "hw-002",
+            title: "Edge Compute Rack Node",
+            seller_id: "hw-supply",
+            kind: ListingKind.Hardware,
+            capability_uri: "",
+            price_minor: 120000,
+            currency: Currency.Eur,
+            active: true,
+        },
+    ]
+
+    for i in 0..items.len() {
+        let item: view Listing = items[i]
+        validate_listing(item)?
+        let dec = std.json.decode<Listing>(std.json.encode(item))?
+        assert dec == item
+    }
+
+    assert filter_by_kind(items, ListingKind.Software).len() == 1
+    assert filter_by_kind(items, ListingKind.Bundle).len() == 1
+    assert filter_by_kind(items, ListingKind.Data).len() == 1
+    assert filter_by_kind(items, ListingKind.AiSystem).len() == 1
+    assert filter_by_kind(items, ListingKind.Software)[0].id == "sw-001"
+    assert filter_by_kind(items, ListingKind.AiSystem)[0].id == "ai-001"
+
+    // Non-Capability with malformed non-empty capability_uri fails closed
+    let bad_sw = Listing {
+        id: "sw-bad-uri",
+        title: "Bad URI Software",
+        seller_id: "ce-net",
+        kind: ListingKind.Software,
+        capability_uri: "http://not-ce-uri",
+        price_minor: 100,
+        currency: Currency.Usd,
+        active: true,
+    }
+    assert (try validate_listing(bad_sw)) == .Err(ListingError.InvalidCapabilityUri)
+}
+
+test "ListingVisibility scoping and fail-closed can_access_listing across all 4 tiers" {
+    let oss = ScopedListing {
+        listing: Listing {
+            id: "oss-ce-scale",
+            title: "ce-scale Open Source",
+            seller_id: "ce-net",
+            kind: ListingKind.Software,
+            capability_uri: "ce://market/software/ce-scale",
+            price_minor: 0,
+            currency: Currency.Usd,
+            active: true,
+        },
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+    }
+    validate_scoped_listing(oss)?
+
+    let commercial = ScopedListing {
+        listing: Listing {
+            id: "com-ai-coder",
+            title: "Enterprise AI Verification Suite",
+            seller_id: "vendor-x",
+            kind: ListingKind.AiSystem,
+            capability_uri: "ce://market/ai/verify-suite",
+            price_minor: 49900,
+            currency: Currency.Usd,
+            active: true,
+        },
+        visibility: ListingVisibility.PublicCommercial,
+        org_id: "",
+        owner_device_id: "",
+    }
+    validate_scoped_listing(commercial)?
+
+    let org_internal = ScopedListing {
+        listing: Listing {
+            id: "org-erp-sync",
+            title: "Acme Internal ERP Sync Service",
+            seller_id: "acme-it",
+            kind: ListingKind.Service,
+            capability_uri: "ce://acme/services/erp-sync",
+            price_minor: 0,
+            currency: Currency.Usd,
+            active: true,
+        },
+        visibility: ListingVisibility.OrgInternal,
+        org_id: "org-acme",
+        owner_device_id: "",
+    }
+    validate_scoped_listing(org_internal)?
+
+    let dev_private = ScopedListing {
+        listing: Listing {
+            id: "dev-local-backup",
+            title: "Local Workstation Backup Daemon",
+            seller_id: "leif",
+            kind: ListingKind.Software,
+            capability_uri: "ce://local/backup",
+            price_minor: 0,
+            currency: Currency.Usd,
+            active: true,
+        },
+        visibility: ListingVisibility.DevicePrivate,
+        org_id: "org-acme",
+        owner_device_id: "workstation-01",
+    }
+    validate_scoped_listing(dev_private)?
+
+    let inactive_oss = ScopedListing {
+        listing: Listing {
+            id: "oss-retired",
+            title: "Retired Tool",
+            seller_id: "ce-net",
+            kind: ListingKind.Software,
+            capability_uri: "",
+            price_minor: 0,
+            currency: Currency.Usd,
+            active: false,
+        },
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+    }
+
+    // Public tiers open to everyone including empty viewer_org_id
+    assert can_access_listing(oss, "")
+    assert can_access_listing(oss, "org-other")
+    assert can_access_listing(commercial, "")
+    assert can_access_listing(commercial, "org-other")
+
+    // Inactive always fails closed
+    assert !can_access_listing(inactive_oss, "org-acme")
+    assert !can_device_access_listing(inactive_oss, "org-acme", "workstation-01")
+
+    // OrgInternal: matching org (case-insensitive / trimmed) allowed; blank/other/ctrl denied
+    assert can_access_listing(org_internal, "org-acme")
+    assert can_access_listing(org_internal, "  ORG-ACME  ")
+    assert !can_access_listing(org_internal, "")
+    assert !can_access_listing(org_internal, "   ")
+    assert !can_access_listing(org_internal, "org-other")
+    assert !can_access_listing(org_internal, "org-acme\n")
+
+    // OrgInternal with missing org_id on listing itself fails closed
+    let bad_org = ScopedListing {
+        listing: org_internal.listing.clone(),
+        visibility: ListingVisibility.OrgInternal,
+        org_id: "   ",
+        owner_device_id: "",
+    }
+    assert !can_access_listing(bad_org, "org-acme")
+    assert !can_access_listing(bad_org, "")
+    assert (try validate_scoped_listing(bad_org)) == .Err(TrackerError.EmptyOrgId)
+
+    // DevicePrivate: denied to org-level viewer; allowed only to matching owning device
+    assert !can_access_listing(dev_private, "org-acme")
+    assert !can_access_listing(dev_private, "")
+    assert can_device_access_listing(dev_private, "org-acme", "workstation-01")
+    assert can_device_access_listing(dev_private, "", "WORKSTATION-01")
+    assert !can_device_access_listing(dev_private, "org-acme", "workstation-02")
+    assert !can_device_access_listing(dev_private, "org-acme", "")
+
+    // PublicCommercial with zero price fails closed
+    let zero_com = ScopedListing {
+        listing: Listing {
+            id: "com-zero",
+            title: "Free Commercial Bug",
+            seller_id: "vendor-x",
+            kind: ListingKind.Service,
+            capability_uri: "",
+            price_minor: 0,
+            currency: Currency.Usd,
+            active: true,
+        },
+        visibility: ListingVisibility.PublicCommercial,
+        org_id: "",
+        owner_device_id: "",
+    }
+    assert (try validate_scoped_listing(zero_com)) == .Err(TrackerError.ZeroCommercialPrice)
+
+    // DevicePrivate without owner_device_id fails closed
+    let bad_dev = ScopedListing {
+        listing: dev_private.listing.clone(),
+        visibility: ListingVisibility.DevicePrivate,
+        org_id: "",
+        owner_device_id: "",
+    }
+    assert (try validate_scoped_listing(bad_dev)) == .Err(TrackerError.EmptyOwnerDeviceId)
+
+    // filter_accessible_listings isolates OrgInternal and excludes DevicePrivate/inactive
+    let all_entries: [ScopedListing; 5] = [oss, commercial, org_internal, dev_private, inactive_oss]
+    let acme_view = filter_accessible_listings(all_entries, "org-acme")
+    assert acme_view.len() == 3
+    assert acme_view[0].listing.id == "oss-ce-scale"
+    assert acme_view[1].listing.id == "com-ai-coder"
+    assert acme_view[2].listing.id == "org-erp-sync"
+
+    let public_view = filter_accessible_listings(all_entries, "")
+    assert public_view.len() == 2
+    assert public_view[0].listing.id == "oss-ce-scale"
+    assert public_view[1].listing.id == "com-ai-coder"
+
+    // JSON round-trip of ScopedListing and ListingVisibility
+    let dec = std.json.decode<ScopedListing>(std.json.encode(all_entries[2]))?
+    assert dec == all_entries[2]
+}
+
+test "SoftwareBundle validation, visibility gating, and JSON round-trip" {
+    let workstation = SoftwareBundle {
+        id: "ce-net-workstation",
+        title: "ce-net Operator Workstation",
+        version: "1.0.0",
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+        packages: ["ce-scale", "ce-market", "ce-memory", "ce-bot"],
+        capability_uri: "ce://market/bundles/ce-net-workstation",
+    }
+    validate_bundle(workstation)?
+    assert can_access_bundle(workstation, "")
+    let dec = std.json.decode<SoftwareBundle>(std.json.encode(workstation))?
+    assert dec == workstation
+
+    let org_bundle = SoftwareBundle {
+        id: "acme-internal-ops",
+        title: "Acme Internal Ops Bundle",
+        version: "2.1.0",
+        visibility: ListingVisibility.OrgInternal,
+        org_id: "org-acme",
+        owner_device_id: "",
+        packages: ["acme-erp", "acme-vpn"],
+        capability_uri: "ce://acme/bundles/ops",
+    }
+    validate_bundle(org_bundle)?
+    assert can_access_bundle(org_bundle, "org-acme")
+    assert !can_access_bundle(org_bundle, "org-other")
+    assert !can_access_bundle(org_bundle, "")
+
+    let priv_bundle = SoftwareBundle {
+        id: "dev-scratch-kit",
+        title: "Private Device Kit",
+        version: "0.1.0",
+        visibility: ListingVisibility.DevicePrivate,
+        org_id: "",
+        owner_device_id: "mac-core-01",
+        packages: ["local-sync"],
+        capability_uri: "",
+    }
+    validate_bundle(priv_bundle)?
+    assert !can_access_bundle(priv_bundle, "org-acme")
+    assert can_device_access_bundle(priv_bundle, "", "mac-core-01")
+    assert !can_device_access_bundle(priv_bundle, "", "mac-core-02")
+
+    // Reject duplicate slugs (case-insensitive)
+    let dup = SoftwareBundle {
+        id: "dup-bundle",
+        title: "Dup",
+        version: "1.0.0",
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+        packages: ["ce-scale", "CE-SCALE"],
+        capability_uri: "",
+    }
+    assert (try validate_bundle(dup)) == .Err(TrackerError.DuplicatePackageSlug)
+
+    // Reject empty packages, invalid slug, bad URI, missing org_id
+    let empty_pkgs = SoftwareBundle {
+        id: "empty-bundle",
+        title: "Empty",
+        version: "1.0.0",
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+        packages: [],
+        capability_uri: "",
+    }
+    assert (try validate_bundle(empty_pkgs)) == .Err(TrackerError.EmptyBundlePackages)
+
+    let bad_slug = SoftwareBundle {
+        id: "bad-pkg-bundle",
+        title: "Bad Pkg",
+        version: "1.0.0",
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+        packages: ["good-pkg", "../escape"],
+        capability_uri: "",
+    }
+    assert (try validate_bundle(bad_slug)) == .Err(TrackerError.InvalidSlug)
+
+    let missing_org = SoftwareBundle {
+        id: "no-org",
+        title: "Missing Org",
+        version: "1.0.0",
+        visibility: ListingVisibility.OrgInternal,
+        org_id: "",
+        owner_device_id: "",
+        packages: ["ce-scale"],
+        capability_uri: "",
+    }
+    assert (try validate_bundle(missing_org)) == .Err(TrackerError.EmptyOrgId)
+}
+
+test "cross-device install tracker: record_install, list_device_installs, bundle_missing_packages, devices_with_package" {
+    let mac_bundle = SoftwareBundle {
+        id: "ce-net-mac-core",
+        title: "ce-net macOS Core",
+        version: "1.2.0",
+        visibility: ListingVisibility.PublicOpenSource,
+        org_id: "",
+        owner_device_id: "",
+        packages: ["ce-scale", "ce-door", "ce-memory", "ce-market"],
+        capability_uri: "ce://market/bundles/ce-net-mac-core",
+    }
+
+    let inv0: Vec<InstalledSoftwareRecord> = []
+    // Empty inventory -> all 4 bundle packages missing
+    let miss0 = bundle_missing_packages(mac_bundle, inv0, "mac-01")?
+    assert miss0.len() == 4
+    assert miss0[0] == "ce-scale"
+    assert miss0[3] == "ce-market"
+
+    // Record installs across two devices
+    let r1 = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-scale",
+        version: "0.3.0",
+        sha256: sample_sha256_a(),
+        launch_unit: "com.ce-net.ce-scale.plist",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500000,
+    }
+    let inv1 = record_install(inv0, r1)?
+
+    let r2 = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-door",
+        version: "1.4.0",
+        sha256: sample_sha256_a(),
+        launch_unit: "com.ce-net.ce-door.plist",
+        status: InstallStatus.Stopped,
+        installed_at_s: 1798500010,
+    }
+    let inv2 = record_install(inv1, r2)?
+
+    let r3 = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-memory",
+        version: "0.9.0",
+        sha256: sample_sha256_a(),
+        launch_unit: "com.ce-net.ce-memory.plist",
+        status: InstallStatus.Outdated,
+        installed_at_s: 1798500020,
+    }
+    let inv3 = record_install(inv2, r3)?
+
+    let r4 = InstalledSoftwareRecord {
+        device_id: "worker-01",
+        slug: "ce-scale",
+        version: "0.3.0",
+        sha256: sample_sha256_b(),
+        launch_unit: "ce-scale.service",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500030,
+    }
+    let inv4 = record_install(inv3, r4)?
+
+    // mac-01 has ce-scale (Running) and ce-door (Stopped) satisfied; ce-memory (Outdated) & ce-market (absent) missing
+    let miss1 = bundle_missing_packages(mac_bundle, inv4, "mac-01")?
+    assert miss1.len() == 2
+    assert miss1[0] == "ce-memory"
+    assert miss1[1] == "ce-market"
+
+    // Upgrade ce-memory in place (upsert) and install ce-market
+    let r3_up = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-memory",
+        version: "1.0.0",
+        sha256: sample_sha256_b(),
+        launch_unit: "com.ce-net.ce-memory.plist",
+        status: InstallStatus.Installed,
+        installed_at_s: 1798500100,
+    }
+    let inv5 = record_install(inv4, r3_up)?
+    assert inv5.len() == 4 // upserted, not duplicated
+
+    let r5 = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-market",
+        version: "2.0.0",
+        sha256: sample_sha256_b(),
+        launch_unit: "com.ce-net.ce-market.plist",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500110,
+    }
+    let inv6 = record_install(inv5, r5)?
+    assert bundle_missing_packages(mac_bundle, inv6, "mac-01")?.is_empty()
+
+    // list_device_installs returns deterministic slug order for mac-01
+    let mac_list = list_device_installs(inv6, "MAC-01")
+    assert mac_list.len() == 4
+    assert mac_list[0].slug == "ce-door"
+    assert mac_list[1].slug == "ce-market"
+    assert mac_list[2].slug == "ce-memory"
+    assert mac_list[2].version == "1.0.0"
+    assert mac_list[3].slug == "ce-scale"
+
+    // Blank or ctrl device_id returns empty list
+    assert list_device_installs(inv6, "").is_empty()
+    assert list_device_installs(inv6, "mac-01\n").is_empty()
+
+    // Failed or Removed package is reported missing again
+    let r5_removed = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-market",
+        version: "2.0.0",
+        sha256: sample_sha256_b(),
+        launch_unit: "",
+        status: InstallStatus.Removed,
+        installed_at_s: 1798500200,
+    }
+    let inv7 = record_install(inv6, r5_removed)?
+    let miss_after_rm = bundle_missing_packages(mac_bundle, inv7, "mac-01")?
+    assert miss_after_rm.len() == 1
+    assert miss_after_rm[0] == "ce-market"
+
+    // Fleet-wide devices_with_package returns sorted devices with active installs
+    let scale_devs = devices_with_package(inv7, "ce-scale")
+    assert scale_devs.len() == 2
+    assert scale_devs[0] == "mac-01"
+    assert scale_devs[1] == "worker-01"
+    assert devices_with_package(inv7, "ce-market").is_empty()
+
+    // Invalid install records fail closed
+    let bad_sha = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-scale",
+        version: "0.3.0",
+        sha256: "not-a-sha256",
+        launch_unit: "com.ce-net.ce-scale.plist",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500000,
+    }
+    assert (try record_install(inv7, bad_sha)) == .Err(TrackerError.InvalidSha256)
+
+    let bad_unit = InstalledSoftwareRecord {
+        device_id: "mac-01",
+        slug: "ce-scale",
+        version: "0.3.0",
+        sha256: sample_sha256_a(),
+        launch_unit: "  ",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500000,
+    }
+    assert (try record_install(inv7, bad_unit)) == .Err(TrackerError.InvalidLaunchUnit)
+
+    let bad_dev = InstalledSoftwareRecord {
+        device_id: "",
+        slug: "ce-scale",
+        version: "0.3.0",
+        sha256: sample_sha256_a(),
+        launch_unit: "unit",
+        status: InstallStatus.Running,
+        installed_at_s: 1798500000,
+    }
+    assert (try record_install(inv7, bad_dev)) == .Err(TrackerError.EmptyDeviceId)
+    assert (try bundle_missing_packages(mac_bundle, inv7, "")) == .Err(TrackerError.EmptyDeviceId)
+
+    // JSON round-trip of InstalledSoftwareRecord
+    let rec_dec = std.json.decode<InstalledSoftwareRecord>(std.json.encode(mac_list[0]))?
+    assert rec_dec == mac_list[0]
+}

@@ -31,8 +31,8 @@ priv fn sample_account(id: str, handle: str, pubkey: str, kind: AccountKind) -> 
     }
 }
 
-test "v0.4.0 protocol manifest advertises all 14 social-commerce features" {
-    assert PROTOCOL_VERSION == "0.4.0"
+test "v0.5.0 protocol manifest advertises all 14 social-commerce features" {
+    assert PROTOCOL_VERSION == "0.5.0"
     let p = social_commerce_protocol()
     assert p.feature_count == 14
     assert p.universal_verticals
@@ -85,6 +85,10 @@ test "verticals cover all 12 sellable categories, bridge ListingKind, and valida
     assert bridge_to_listing_kind(MarketVertical.Compute) == ListingKind.Compute
     assert bridge_from_listing_kind(ListingKind.Capability) == MarketVertical.Software
     assert bridge_from_listing_kind(ListingKind.Hardware) == MarketVertical.Hardware
+    assert bridge_from_listing_kind(ListingKind.Software) == MarketVertical.Software
+    assert bridge_from_listing_kind(ListingKind.Bundle) == MarketVertical.Bundle
+    assert bridge_from_listing_kind(ListingKind.Data) == MarketVertical.Data
+    assert bridge_from_listing_kind(ListingKind.AiSystem) == MarketVertical.AISystem
 
     // Valid factory vertical listing with ce://git repo binding
     let factory_vl = VerticalListing {

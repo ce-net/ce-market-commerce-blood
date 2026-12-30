@@ -1,20 +1,21 @@
 namespace ce_market_commerce
 
-// Top-level protocol metadata and capability manifest for `ce_market_commerce` v0.4.0.
+// Top-level protocol metadata and capability manifest for `ce_market_commerce` v0.5.0.
 // All modules in `src/` share `namespace ce_market_commerce`:
-// - `money.blood`        : Checked integer minor-unit USD/KES/EUR math & bps fee split
-// - `listing.blood`      : Core listing invariants & strict `ce://` URI validation
-// - `escrow.blood`       : Fail-closed escrow state machine with owner-signature lock
-// - `search.blood`       : Case-insensitive listing search & currency filtering
-// - `compute_earn.blood` : Idle compute/GPU auto-earning matcher & hourly quoting
-// - `verticals.blood`    : 12 universal sellable verticals, fulfillment modes & SLA metadata
-// - `accounts.blood`     : Verified human & AI agent accounts, Ed25519, GitHub & `ce://git`
-// - `trust.blood`        : Web-of-Trust peer vouches, verified reviews & 0..=1000 trust score
-// - `threads.blood`      : Social threads, RFQs, bounties, bids, tombstones & secret scrubber
-// - `supply_chain.blood` : 6-stage logistics tracker, stack bundles, 3-of-5 arbitration & agent RFQ staging
-// - `ffi.blood`          : Fail-closed C-ABI `cmc_*` exports
+// - `money.blood`          : Checked integer minor-unit USD/KES/EUR add/sub/mul, CurrencyMismatch & bps fee split (P09-01)
+// - `listing.blood`        : Core listing invariants, universal ListingKind/ListingVisibility, B2B BundleTier (P09-17) & `ce://` URI validation
+// - `escrow.blood`         : Fail-closed escrow state machine with owner-signature lock
+// - `search.blood`         : Case-insensitive listing search, currency & kind filtering
+// - `compute_earn.blood`   : Idle compute/GPU auto-earning matcher & hourly quoting
+// - `bundle_tracker.blood` : SoftwareBundle manifests, org/device visibility scoping & cross-device install tracker
+// - `verticals.blood`      : 12 universal sellable verticals, fulfillment modes & SLA metadata
+// - `accounts.blood`       : Verified human & AI agent accounts, Ed25519, GitHub & `ce://git`
+// - `trust.blood`          : Web-of-Trust peer vouches, verified reviews & 0..=1000 trust score
+// - `threads.blood`        : Social threads, RFQs, bounties, bids, tombstones & secret scrubber
+// - `supply_chain.blood`   : 6-stage logistics tracker, stack bundles, 3-of-5 arbitration & agent RFQ staging
+// - `ffi.blood`            : Fail-closed C-ABI `cmc_*` exports
 
-pub const PROTOCOL_VERSION: str = "0.4.0"
+pub const PROTOCOL_VERSION: str = "0.5.0"
 pub const SOCIAL_COMMERCE_FEATURE_COUNT: u32 = 14
 
 /// Capability descriptor enumerating the 14 fail-closed social-commerce protocol features.

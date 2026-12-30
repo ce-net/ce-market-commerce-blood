@@ -19,6 +19,24 @@ pub struct Money {
 pub enum MoneyError {
     InvalidFeeBps,
     Overflow,
+    Underflow,
+    CurrencyMismatch,
+}
+
+/// Checked integer addition for u64 minor units.
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { MoneyError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+/// Checked integer subtraction for u64 minor units.
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { MoneyError } {
+    if a < b {
+        fail .Underflow
+    }
+    a - b
 }
 
 /// Checked integer multiplication for u64 minor units.
@@ -30,6 +48,30 @@ pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { MoneyError } {
         fail .Overflow
     }
     a * b
+}
+
+/// Checked addition of two Money values; fails closed on currency mismatch or u64 overflow.
+pub fn checked_add_money(a: Money, b: Money) -> Money fails { MoneyError } {
+    if a.currency != b.currency {
+        fail .CurrencyMismatch
+    }
+    let total = checked_add_u64(a.amount_minor, b.amount_minor)?
+    Money { amount_minor: total, currency: a.currency }
+}
+
+/// Checked subtraction of two Money values; fails closed on currency mismatch or u64 underflow.
+pub fn checked_sub_money(a: Money, b: Money) -> Money fails { MoneyError } {
+    if a.currency != b.currency {
+        fail .CurrencyMismatch
+    }
+    let diff = checked_sub_u64(a.amount_minor, b.amount_minor)?
+    Money { amount_minor: diff, currency: a.currency }
+}
+
+/// Checked scalar multiplication of a Money value; fails closed on u64 overflow.
+pub fn checked_mul_money(m: Money, qty: u64) -> Money fails { MoneyError } {
+    let total = checked_mul_u64(m.amount_minor, qty)?
+    Money { amount_minor: total, currency: m.currency }
 }
 
 /// Checked integer platform fee in minor units from basis points (0..=10000).

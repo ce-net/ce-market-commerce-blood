@@ -11,6 +11,8 @@ pub fn cmc_platform_fee_bps(amount_minor: u64, fee_bps: u64) -> u64 {
     platform_fee_bps(amount_minor, fee_bps) catch {
         MoneyError.InvalidFeeBps => std.u64.MAX
         MoneyError.Overflow => std.u64.MAX
+        MoneyError.Underflow => std.u64.MAX
+        MoneyError.CurrencyMismatch => std.u64.MAX
     }
 }
 

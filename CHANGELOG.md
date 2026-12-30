@@ -2,6 +2,17 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Unified Canonical Trunk (Blood `0.0.26`)
+Reconciled the diverged 3-commit production server branch (`97ed4ba`, `5de5ac0`, `8f14085`) with the `v0.4.0` 14-feature social-commerce & C-ABI FFI core (`50c91ba`) into one canonical Pure Blood `0.0.26` trunk:
+- **`src/money.blood` (P09-01)**: Added checked `checked_add_u64`, `checked_sub_u64`, `checked_add_money`, `checked_sub_money`, `checked_mul_money` and fail-closed `MoneyError.Underflow` / `MoneyError.CurrencyMismatch`.
+- **`src/listing.blood` (P09-17)**: Added `BundleTier`, `bundle_unit_price_minor`, `bundle_total_money`, universal `ListingKind` (`Software`, `Bundle`, `Data`, `AiSystem`), `ListingVisibility` (`PublicOpenSource`, `PublicCommercial`, `OrgInternal`, `DevicePrivate`), and `ScopedListing`.
+- **`src/bundle_tracker.blood`**: Added `SoftwareBundle`, `InstalledSoftwareRecord`, `InstallStatus`, `TrackerError`, strict slug/SHA-256/launch-unit validation, visibility/org access control, and cross-device install tracking.
+- **`src/search.blood`**: Added `filter_by_kind` preserving input order.
+- **`src/verticals.blood` & `src/supply_chain.blood`**: Bridged all 8 `ListingKind` variants to `MarketVertical` and handled all `MoneyError` variants fail-closed across escrow, FFI, and supply-chain modules.
+- **Preserved 100% of `v0.4.0`**: All 14 social-commerce features, all 10 `cmc_*` C-ABI FFI exports, and all combined VM unit/adversarial tests.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added — Universal Social-Commerce Core (14-Feature Protocol, Blood `0.0.26`)

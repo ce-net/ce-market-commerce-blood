@@ -176,7 +176,7 @@ pub enum SupplyChainError {
     TrustScoreTooLow,
 }
 
-priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { SupplyChainError } {
+priv fn sc_checked_add_u64(a: u64, b: u64) -> u64 fails { SupplyChainError } {
     if a > std.u64.MAX - b {
         fail .AmountOverflow
     }
@@ -348,7 +348,7 @@ pub fn compute_referral_split(
     platform_bps: u64,
     referral_bps: u64,
 ) -> ReferralSplit fails { SupplyChainError } {
-    let total_bps = checked_add_u64(platform_bps, referral_bps) catch {
+    let total_bps = sc_checked_add_u64(platform_bps, referral_bps) catch {
         SupplyChainError.AmountOverflow => fail .InvalidFeeSplitBps,
         _ => fail .InvalidFeeSplitBps,
     }
@@ -358,12 +358,16 @@ pub fn compute_referral_split(
     let platform_fee = platform_fee_bps(gross_minor, platform_bps) catch {
         MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .CurrencyMismatch,
     }
     let referral_fee = platform_fee_bps(gross_minor, referral_bps) catch {
         MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .CurrencyMismatch,
     }
-    let combined_fees = checked_add_u64(platform_fee, referral_fee)?
+    let combined_fees = sc_checked_add_u64(platform_fee, referral_fee)?
     if combined_fees > gross_minor {
         fail .AmountOverflow
     }
@@ -402,9 +406,11 @@ pub fn quote_stack_bundle(
         }
         let line_total = checked_mul_u64(item.unit_price_minor, item.qty) catch {
             MoneyError.Overflow => fail .AmountOverflow,
+            MoneyError.Underflow => fail .AmountOverflow,
+            MoneyError.CurrencyMismatch => fail .CurrencyMismatch,
             MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
         }
-        gross = checked_add_u64(gross, line_total)?
+        gross = sc_checked_add_u64(gross, line_total)?
     }
     let split = compute_referral_split(gross, platform_bps, referral_bps)?
     BundleQuote {
@@ -637,6 +643,8 @@ pub fn evaluate_agent_rfq_bid(
     }
     let total = checked_mul_u64(bid.unit_price_minor, env.required_qty) catch {
         MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.Underflow => fail .AmountOverflow,
+        MoneyError.CurrencyMismatch => fail .CurrencyMismatch,
         MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
     }
     if total > env.budget_ceiling_minor {

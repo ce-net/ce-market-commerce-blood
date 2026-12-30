@@ -6,6 +6,18 @@ pub enum ListingKind {
     Service,
     Compute,
     Hardware,
+    Software,
+    Bundle,
+    Data,
+    AiSystem,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ListingVisibility {
+    PublicOpenSource,
+    PublicCommercial,
+    OrgInternal,
+    DevicePrivate,
 }
 
 @derive(Eq, std.Json)
@@ -18,6 +30,14 @@ pub struct Listing {
     pub price_minor: u64,
     pub currency: Currency,
     pub active: bool,
+}
+
+@derive(Eq, std.Json)
+pub struct ScopedListing {
+    pub listing: Listing,
+    pub visibility: ListingVisibility,
+    pub org_id: str,
+    pub owner_device_id: str,
 }
 
 @derive(Copy, Eq, std.Json)
@@ -124,5 +144,41 @@ pub fn validate_listing(listing: Listing) fails { ListingError } {
         if !is_valid_ce_uri(listing.capability_uri) {
             fail .InvalidCapabilityUri
         }
+    } else if !listing.capability_uri.is_empty() {
+        if !is_valid_ce_uri(listing.capability_uri) {
+            fail .InvalidCapabilityUri
+        }
     }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct BundleTier {
+    pub min_qty: u64,
+    pub discount_bps: u64,
+}
+
+/// Computes the checked discounted unit price (in minor units) for a B2B bundle tier.
+/// Discount is expressed in basis points (0..=10000) and fails closed on invalid bps.
+pub fn bundle_unit_price_minor(unit_price_minor: u64, discount_bps: u64) -> u64 fails { MoneyError } {
+    let discount = platform_fee_bps(unit_price_minor, discount_bps)?
+    checked_sub_u64(unit_price_minor, discount)?
+}
+
+/// Computes the checked total `Money` for a B2B bundle order using the highest matching tier
+/// (`qty >= tier.min_qty`). Fails closed on invalid discount bps or u64 overflow.
+pub fn bundle_total_money(listing: Listing, qty: u64, tiers: [BundleTier]) -> Money fails { MoneyError } {
+    let best_bps: u64 = 0
+    for i in 0..tiers.len() {
+        let t = tiers[i]
+        if t.discount_bps > MAX_FEE_BPS {
+            fail .InvalidFeeBps
+        }
+        if qty >= t.min_qty && t.discount_bps > best_bps {
+            best_bps = t.discount_bps
+        }
+    }
+    let gross = checked_mul_u64(listing.price_minor, qty)?
+    let discount = platform_fee_bps(gross, best_bps)?
+    let net = checked_sub_u64(gross, discount)?
+    Money { amount_minor: net, currency: listing.currency }
 }
