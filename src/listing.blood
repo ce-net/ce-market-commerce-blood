@@ -60,24 +60,55 @@ priv fn is_ce_seg_byte(b: u8) -> bool {
     is_ce_host_byte(b) || b == 58 || b == 126
 }
 
-/// Checks whether a string is a valid non-empty `ce://` capability URI with no
-/// control characters, whitespace, query/fragment/userinfo/backslash injection, or path traversal.
-pub fn is_valid_ce_uri(uri: str) -> bool {
-    if !uri.starts_with("ce://") {
-        return false
-    }
-    if uri.len() <= 5 {
-        return false
-    }
-    for i in 0..uri.len() {
-        let b = uri.byte(i)
-        if b <= 32 || b == 127 || b == 64 || b == 63 || b == 35 || b == 92 {
-            return false
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+priv fn listing_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
         }
     }
-    let rest = uri[5..uri.len()]
-    let slash_idx = rest.find("/") catch { NotFound { .. } => rest.len() }
-    let host = rest[0..slash_idx]
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_loopback_ce_host(host: str) -> bool {
+    let low = listing_ascii_lower(host)
+    low == "localhost"
+        || low.ends_with(".localhost")
+        || low.starts_with("127.")
+        || low == "0.0.0.0"
+        || low == "2130706433"
+        || low == "0x7f000001"
+}
+
+/// Validates a permissionless DID publisher key suffix (`@<pub16>` .. `@<pub64>`,
+/// strictly lowercase hex and non-zero, matching `ce-group-apply`).
+pub fn is_valid_did_pub_suffix(pub_hex: str) -> bool {
+    if pub_hex.len() < 16 || pub_hex.len() > 64 {
+        return false
+    }
+    let has_nonzero = false
+    for i in 0..pub_hex.len() {
+        let b = pub_hex.byte(i)
+        if !is_lower_hex_byte(b) {
+            return false
+        }
+        if b != 48 {
+            has_nonzero = true
+        }
+    }
+    has_nonzero
+}
+
+priv fn is_valid_ce_host_label(host: str) -> bool {
     if host.is_empty() {
         return false
     }
@@ -97,8 +128,56 @@ pub fn is_valid_ce_uri(uri: str) -> bool {
         }
         prev_dot = b == 46
     }
+    !is_loopback_ce_host(host)
+}
+
+/// Checks whether a string is a valid non-empty `ce://` capability URI — supporting both
+/// canonical `ce://<slug>[/<path>]` and permissionless DID-suffixed `ce://<slug>@<pub16>[/<path>]`
+/// (matching `ce-group-apply`) while failing closed on userinfo spoofing (`ce://evil@good/op`),
+/// control characters, whitespace, query/fragment/backslash injection, loopback hosts,
+/// path traversal (`..`), and embedded secrets.
+pub fn is_valid_ce_uri(uri: str) -> bool {
+    if !uri.starts_with("ce://") {
+        return false
+    }
+    if uri.len() <= 5 {
+        return false
+    }
+    if contains_secret_or_loopback(uri) {
+        return false
+    }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b <= 32 || b == 127 || b == 63 || b == 35 || b == 92 {
+            return false
+        }
+    }
+    let rest = uri[5..uri.len()]
+    let slash_idx = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let raw_host = rest[0..slash_idx]
+    if raw_host.is_empty() {
+        return false
+    }
+    let at_idx = raw_host.find("@") catch { NotFound { .. } => raw_host.len() }
+    if at_idx < raw_host.len() {
+        let slug = raw_host[0..at_idx]
+        let pub_hex = raw_host[at_idx + 1..raw_host.len()]
+        if pub_hex.contains("@") {
+            return false
+        }
+        if !is_valid_ce_host_label(slug) || !is_valid_did_pub_suffix(pub_hex) {
+            return false
+        }
+    } else {
+        if !is_valid_ce_host_label(raw_host) {
+            return false
+        }
+    }
     if slash_idx < rest.len() {
         let raw_path = rest[slash_idx + 1..rest.len()].clone()
+        if raw_path.contains("@") {
+            return false
+        }
         let parts = raw_path.split("/")
         for i in 0..parts.len() {
             let seg = parts[i]

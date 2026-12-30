@@ -1373,3 +1373,90 @@ test "cross-device install tracker: record_install, list_device_installs, bundle
     let rec_dec = std.json.decode<InstalledSoftwareRecord>(std.json.encode(mac_list[0]))?
     assert rec_dec == mac_list[0]
 }
+
+test "v0.7.0 @pub16 DID-suffixed ce:// URIs and /api/compute/offers catalog alias" {
+    // Valid permissionless @pub16 and @pub64 DID-suffixed ce:// URIs (ce-group-apply format)
+    assert is_valid_ce_uri("ce://weather-radar@a1b2c3d4e5f60708")
+    assert is_valid_ce_uri("ce://wasm-compute@97eb8f90ce438480/run")
+    assert is_valid_ce_uri("ce://nordic-node@a1b2c3d4e5f607089988776655443322a1b2c3d4e5f607089988776655443322")
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://weather-radar@a1b2c3d4e5f60708")) == 1u8
+
+    // Fail closed on userinfo spoofing, invalid pub suffixes, loopback hosts, traversal, HTTP, and secrets
+    assert !is_valid_ce_uri("ce://evil@good/op")
+    assert !is_valid_ce_uri("ce://user@host")
+    assert !is_valid_ce_uri("ce://slug@0000000000000000")
+    assert !is_valid_ce_uri("ce://slug@a1b2c3d4e5f6070")
+    assert !is_valid_ce_uri("ce://slug@A1B2C3D4E5F60708")
+    assert !is_valid_ce_uri("ce://a@b@a1b2c3d4e5f60708")
+    assert !is_valid_ce_uri("ce://@a1b2c3d4e5f60708")
+    assert !is_valid_ce_uri("ce://slug/path@a1b2c3d4e5f60708")
+    assert !is_valid_ce_uri("ce://127.0.0.1/api")
+    assert !is_valid_ce_uri("ce://127.0.0.1@a1b2c3d4e5f60708")
+    assert !is_valid_ce_uri("ce://localhost/api")
+    assert !is_valid_ce_uri("http://127.0.0.1:7780/ce/market")
+    assert !is_valid_ce_uri("ce://wasm-compute@97eb8f90ce438480/../etc/passwd")
+    assert !is_valid_ce_uri("ce://market/sk-proj-secret1234567890")
+    assert !is_valid_ce_uri("ce://market/ghp_0123456789abcdef012345")
+    assert cmc_is_valid_ce_uri(std.bytes.of_str("ce://127.0.0.1@a1b2c3d4e5f60708")) == 0u8
+
+    // Listing validation accepts @pub16 DID-suffixed Compute & Capability URIs
+    let did_compute = Listing {
+        id: "cap-nordic-wasm-did",
+        title: "Nordic Compute Metered WASM Slot",
+        seller_id: "did:ce:97eb8f90ce438480",
+        kind: ListingKind.Compute,
+        capability_uri: "ce://wasm-compute@97eb8f90ce438480",
+        price_minor: 2500,
+        currency: Currency.Usd,
+        active: true,
+    }
+    validate_listing(did_compute)?
+
+    let inactive_compute = Listing {
+        id: "cap-idle-off",
+        title: "Paused Compute Node",
+        seller_id: "did:ce:a6d0509f684c4023",
+        kind: ListingKind.Compute,
+        capability_uri: "ce://gpu-slot@a6d0509f684c4023",
+        price_minor: 1500,
+        currency: Currency.Usd,
+        active: false,
+    }
+    let cap_non_compute = Listing {
+        id: "cap-kenyon-canbus",
+        title: "Kenyon CAN-Bus Analyzer",
+        seller_id: "did:ce:a6d0509f684c4023",
+        kind: ListingKind.Capability,
+        capability_uri: "ce://kenyon-canbus@a6d0509f684c4023",
+        price_minor: 4500,
+        currency: Currency.Usd,
+        active: true,
+    }
+    let cheap_compute = Listing {
+        id: "cap-cheap-wasm",
+        title: "Community WASM Worker",
+        seller_id: "did:ce:162885c133f8f8db",
+        kind: ListingKind.Compute,
+        capability_uri: "ce://wasm-worker@162885c133f8f8db",
+        price_minor: 900,
+        currency: Currency.Usd,
+        active: true,
+    }
+
+    // /api/compute/offers GET alias normalization & direct kind=Compute projection
+    assert is_compute_offers_alias_path("/api/compute/offers")
+    assert is_compute_offers_alias_path("/api/compute/offers?visibility=PublicCommercial")
+    assert !is_compute_offers_alias_path("/api/catalog")
+    assert normalize_catalog_query_path("/api/compute/offers") == "/api/catalog?kind=Compute"
+    assert normalize_catalog_query_path("/api/compute/offers?org=ce-net") == "/api/catalog?kind=Compute&org=ce-net"
+    assert normalize_catalog_query_path("/api/catalog?kind=Compute") == "/api/catalog?kind=Compute"
+
+    let catalog_all: [Listing; 4] = [did_compute, inactive_compute, cap_non_compute, cheap_compute]
+    let active_offers = compute_offers_catalog(catalog_all, true)
+    assert active_offers.len() == 2
+    assert active_offers[0].id == "cap-cheap-wasm"
+    assert active_offers[1].id == "cap-nordic-wasm-did"
+
+    let all_offers = compute_offers_catalog(catalog_all, false)
+    assert all_offers.len() == 3
+}

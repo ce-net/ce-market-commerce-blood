@@ -2,6 +2,18 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.7.0] - 2026-12-30
+
+### Fixed & Added — Cross-Cell `@pub16` DID-Suffixed `ce://` URIs & `/api/compute/offers` Alias (Blood `0.0.26`)
+- **`src/listing.blood`**:
+  - Upgraded `is_valid_ce_uri` (and C-ABI `cmc_is_valid_ce_uri`) to accept permissionless `@<pub16>`..`@<pub64>` DID-suffixed `ce://` capability URIs (`ce://<slug>@<16..64-lower-hex>[/<path>]`, matching `ce-group-apply` / `cell:ce.groups@1.0.0`) via new `is_valid_did_pub_suffix`.
+  - Preserved strict fail-closed rejection of userinfo spoofing (`ce://evil@good/op`, `ce://user@host`), all-zero/uppercase/malformed publisher keys, multiple `@`, `@` in path segments, non-`ce://` schemes (`http://`, `https://`), loopback hosts (`127.*`, `localhost`, `0.0.0.0`, `2130706433`), path traversal (`..`), and embedded secrets (`sk-`, `ghp_`, `AKIA`, PEM keys).
+- **`src/search.blood`**:
+  - Added `is_compute_offers_alias_path`, `normalize_catalog_query_path` (mapping `/api/compute/offers[?<params>]` -> `/api/catalog?kind=Compute[&<params>]`), and `compute_offers_catalog` projecting active `ListingKind.Compute` listings deterministically by price + ID.
+- **`src/tests.blood`**:
+  - Added comprehensive VM unit & adversarial tests covering `@pub16` acceptance, fail-closed spoofing/loopback/secret/traversal denials, FFI parity, and `/api/compute/offers` alias resolution.
+- **`package.blood` & `src/lib.blood`**: Bumped canonical version to `0.7.0` (rollback target: `v0.6.0` / `05308f8`).
+
 ## [0.6.0] - 2026-12-30
 
 ### Added — Airbnb-for-Compute Real-Money Escrow & Multi-Company B2B Settlement Engine (Blood `0.0.26`)

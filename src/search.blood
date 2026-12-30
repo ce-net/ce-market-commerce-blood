@@ -105,3 +105,34 @@ pub fn filter_by_kind(listings: [Listing], kind: ListingKind) -> Vec<Listing> {
     }
     out
 }
+
+/// Returns `true` iff `raw_target` addresses the `/api/compute/offers` GET alias
+/// (exact path or with query string).
+pub fn is_compute_offers_alias_path(raw_target: str) -> bool {
+    let trimmed = raw_target.trim()
+    let path = trimmed.split("?")[0]
+    path == "/api/compute/offers"
+}
+
+/// Rewrites the legacy/CLI `/api/compute/offers` GET alias cleanly onto `/api/catalog?kind=Compute`
+/// while preserving any additional query parameters (e.g. `visibility`, `org`, `device`).
+pub fn normalize_catalog_query_path(raw_target: str) -> str {
+    let trimmed = raw_target.trim()
+    if !is_compute_offers_alias_path(trimmed) {
+        return trimmed.clone()
+    }
+    let q_idx = trimmed.find("?") catch { NotFound { .. } => return "/api/catalog?kind=Compute" }
+    let extra = trimmed[q_idx + 1..trimmed.len()]
+    if extra.is_empty() {
+        return "/api/catalog?kind=Compute"
+    }
+    "/api/catalog?kind=Compute&${extra}"
+}
+
+/// Direct `kind=Compute` catalog projection backing the `/api/compute/offers` GET alias.
+/// When `only_active` is true, inactive offers are excluded; results sort by lowest `price_minor`
+/// then `id`.
+pub fn compute_offers_catalog(listings: [Listing], only_active: bool) -> Vec<Listing> {
+    let compute_only = filter_by_kind(listings, ListingKind.Compute)
+    search_listings(compute_only, "", only_active)
+}
