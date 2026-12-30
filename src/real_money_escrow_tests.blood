@@ -1,0 +1,514 @@
+namespace ce_market_commerce
+
+// === Real-Money Airbnb-for-Compute Escrow & Multi-Company B2B Settlement VM Test Suite ===
+
+priv fn rm_sample_digest_a() -> str {
+    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+}
+
+priv fn rm_sample_digest_b() -> str {
+    "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
+}
+
+priv fn rm_sample_digest_c() -> str {
+    "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+}
+
+priv fn rm_sample_splits() -> Vec<RevenueSplitSpec> {
+    [
+        RevenueSplitSpec {
+            recipient_did: "did:ce:host-stockholm-gpu01",
+            role: "primary_host",
+            bps: 7000,
+            is_primary: true,
+        },
+        RevenueSplitSpec {
+            recipient_did: "did:ce:vendor-nairobi-vision",
+            role: "capability_vendor",
+            bps: 2000,
+            is_primary: false,
+        },
+        RevenueSplitSpec {
+            recipient_did: "did:ce:org-cenet-protocol",
+            role: "protocol_treasury",
+            bps: 1000,
+            is_primary: false,
+        },
+    ]
+}
+
+priv fn rm_sample_escrow_req(
+    escrow_id: str,
+    currency: RealMoneyCurrency,
+    gross_minor: i64,
+    rail: PaymentRail,
+) -> MeteredComputeEscrowRequest {
+    MeteredComputeEscrowRequest {
+        escrow_id: escrow_id.clone(),
+        buyer_did: "did:ce:company-nordic-robotics",
+        buyer_legal_cid: "b3:0123456789abcdef0123456789abcdef",
+        seller_did: "did:ce:vendor-nairobi-vision",
+        host_did: "did:ce:host-stockholm-gpu01",
+        wasm_job_cid: "cid:wasm-job-9001",
+        wasm_output_blake3: rm_sample_digest_a(),
+        fuel_used: 2450000,
+        wall_ms: 1850,
+        currency: currency,
+        gross_minor: gross_minor,
+        payment_rail: rail,
+        splits: rm_sample_splits(),
+        created_at_s: 1798593000,
+    }
+}
+
+test "real_money checked i64 arithmetic enforces USD/EUR/SEK/KES precision, overflow, and non-positive exploits" {
+    assert real_money_currency_code(RealMoneyCurrency.Usd) == "USD"
+    assert real_money_currency_code(RealMoneyCurrency.Eur) == "EUR"
+    assert real_money_currency_code(RealMoneyCurrency.Sek) == "SEK"
+    assert real_money_currency_code(RealMoneyCurrency.Kes) == "KES"
+    assert real_money_minor_unit_name(RealMoneyCurrency.Sek) == "ore"
+    assert real_money_from_market_currency(Currency.Kes) == RealMoneyCurrency.Kes
+
+    // Checked add/sub/mul happy paths
+    let a = RealMoneyAmount { minor: 12500, currency: RealMoneyCurrency.Sek }
+    let b = RealMoneyAmount { minor: 7499, currency: RealMoneyCurrency.Sek }
+    let sum = checked_add_real_money(a, b)?
+    assert sum.minor == 19999
+    assert sum.currency == RealMoneyCurrency.Sek
+    let diff = checked_sub_real_money(sum, b)?
+    assert diff.minor == 12500
+    let mul = checked_mul_real_money(a, 4)?
+    assert mul.minor == 50000
+
+    // Overflow & signed-min traps fail closed
+    assert (try checked_add_i64(std.i64.MAX, 1)) == .Err(RealMoneyEscrowError.ArithmeticOverflow)
+    assert (try checked_sub_i64(std.i64.MIN, 1)) == .Err(RealMoneyEscrowError.ArithmeticOverflow)
+    assert (try checked_mul_i64(std.i64.MAX, 2)) == .Err(RealMoneyEscrowError.ArithmeticOverflow)
+    assert (try checked_mul_i64(std.i64.MIN, -1)) == .Err(RealMoneyEscrowError.ArithmeticOverflow)
+
+    // Currency mismatch & negative/zero price exploits fail closed
+    let usd = RealMoneyAmount { minor: 5000, currency: RealMoneyCurrency.Usd }
+    assert (try checked_add_real_money(a, usd)) == .Err(RealMoneyEscrowError.CurrencyMismatch)
+    assert (try checked_add_real_money(RealMoneyAmount { minor: 0, currency: RealMoneyCurrency.Usd }, usd)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+    assert (try checked_add_real_money(RealMoneyAmount { minor: -100, currency: RealMoneyCurrency.Usd }, usd)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+    assert (try checked_mul_real_money(usd, 0)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+    assert (try checked_mul_real_money(usd, -3)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+
+    // Metered compute ceiling-rounded integer quote
+    let q = quote_metered_compute(MeteredComputeQuoteRequest {
+        fuel_used: 2000001,
+        wall_ms: 1501,
+        rate_minor_per_1m_fuel: 120,
+        rate_minor_per_sec: 15,
+        min_charge_minor: 50,
+        currency: RealMoneyCurrency.Usd,
+    })?
+    // ceil(2_000_001 / 1_000_000) = 3 * 120 = 360; ceil(1501 / 1000) = 2 * 15 = 30 -> 390 cents
+    assert q.minor == 390
+    assert q.currency == RealMoneyCurrency.Usd
+
+    // Negative rate or zero fuel/wall fail closed
+    let bad_rate = try quote_metered_compute(MeteredComputeQuoteRequest {
+        fuel_used: 1000,
+        wall_ms: 100,
+        rate_minor_per_1m_fuel: -5,
+        rate_minor_per_sec: 10,
+        min_charge_minor: 1,
+        currency: RealMoneyCurrency.Eur,
+    })
+    assert bad_rate == .Err(RealMoneyEscrowError.NegativeRate)
+    let bad_zero = try quote_metered_compute(MeteredComputeQuoteRequest {
+        fuel_used: 0,
+        wall_ms: 100,
+        rate_minor_per_1m_fuel: 10,
+        rate_minor_per_sec: 10,
+        min_charge_minor: 1,
+        currency: RealMoneyCurrency.Eur,
+    })
+    assert bad_zero == .Err(RealMoneyEscrowError.InvalidJobProof)
+}
+
+test "real_money B2B revenue splits guarantee exact sum(payouts) == gross_minor with primary remainder" {
+    // 3-way 3334 / 3333 / 3333 split on awkward prime/tiny/huge amounts
+    let three_way: Vec<RevenueSplitSpec> = [
+        RevenueSplitSpec { recipient_did: "did:ce:primary-host-01", role: "primary_host", bps: 3334, is_primary: true },
+        RevenueSplitSpec { recipient_did: "did:ce:vendor-model-02", role: "model_vendor", bps: 3333, is_primary: false },
+        RevenueSplitSpec { recipient_did: "did:ce:vendor-orch-03", role: "orchestrator", bps: 3333, is_primary: false },
+    ]
+    let test_amounts: [i64; 6] = [1, 7, 100, 33333, 999999, std.i64.MAX]
+    for i in 0..test_amounts.len() {
+        let gross = test_amounts[i]
+        let lines = compute_b2b_revenue_splits(gross, RealMoneyCurrency.Eur, three_way.view_of())?
+        assert lines.len() == 3
+        let total: i64 = 0
+        for j in 0..lines.len() {
+            total = checked_add_i64(total, lines[j].amount_minor)?
+            if j > 0 {
+                assert lines[j].remainder_minor == 0
+            }
+        }
+        assert total == gross
+        // For gross == 1, base shares are all 0 and primary gets exact remainder 1
+        if gross == 1 {
+            assert lines[0].amount_minor == 1
+            assert lines[0].remainder_minor == 1
+            assert lines[1].amount_minor == 0
+            assert lines[2].amount_minor == 0
+        }
+    }
+
+    // Invalid BPS sum (!= 10000), zero/negative bps, missing/multiple primary, duplicate DID fail closed
+    let bad_sum: Vec<RevenueSplitSpec> = [
+        RevenueSplitSpec { recipient_did: "did:ce:host-a001", role: "host", bps: 6000, is_primary: true },
+        RevenueSplitSpec { recipient_did: "did:ce:vend-b001", role: "vendor", bps: 3000, is_primary: false },
+    ]
+    assert (try compute_b2b_revenue_splits(10000, RealMoneyCurrency.Usd, bad_sum.view_of())) == .Err(RealMoneyEscrowError.InvalidSplitBps)
+
+    let no_primary: Vec<RevenueSplitSpec> = [
+        RevenueSplitSpec { recipient_did: "did:ce:host-a001", role: "host", bps: 7000, is_primary: false },
+        RevenueSplitSpec { recipient_did: "did:ce:vend-b001", role: "vendor", bps: 3000, is_primary: false },
+    ]
+    assert (try compute_b2b_revenue_splits(10000, RealMoneyCurrency.Usd, no_primary.view_of())) == .Err(RealMoneyEscrowError.InvalidSplitPrimary)
+
+    let two_primaries: Vec<RevenueSplitSpec> = [
+        RevenueSplitSpec { recipient_did: "did:ce:host-a001", role: "host", bps: 7000, is_primary: true },
+        RevenueSplitSpec { recipient_did: "did:ce:vend-b001", role: "vendor", bps: 3000, is_primary: true },
+    ]
+    assert (try compute_b2b_revenue_splits(10000, RealMoneyCurrency.Usd, two_primaries.view_of())) == .Err(RealMoneyEscrowError.InvalidSplitPrimary)
+
+    let dup_did: Vec<RevenueSplitSpec> = [
+        RevenueSplitSpec { recipient_did: "did:ce:host-a001", role: "host", bps: 7000, is_primary: true },
+        RevenueSplitSpec { recipient_did: "did:ce:HOST-A001", role: "vendor", bps: 3000, is_primary: false },
+    ]
+    assert (try compute_b2b_revenue_splits(10000, RealMoneyCurrency.Usd, dup_did.view_of())) == .Err(RealMoneyEscrowError.DuplicateSplitRecipient)
+}
+
+test "real_money invariant 1: autonomous bot or missing hardware Pay passkey fails closed with PasskeyRequiredPay" {
+    let ledger = new_real_money_escrow_ledger()
+    let req = rm_sample_escrow_req("esc-paylock-001", RealMoneyCurrency.Usd, 25000, PaymentRail.StripeUsd)
+    let _opened = open_metered_compute_escrow(mut ledger, req)?
+
+    // Empty signature
+    let r_empty = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-paylock-001",
+        verified_output_blake3: rm_sample_digest_a(),
+        owner_sig_ref: "",
+        settled_at_s: 1798593100,
+    })
+    assert r_empty == .Err(RealMoneyEscrowError.PasskeyRequiredPay { approve_uri: "ce://approve" })
+
+    // Wrong prefix (not hardware passkey:Pay:)
+    let r_wrong_prefix = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-paylock-001",
+        verified_output_blake3: rm_sample_digest_a(),
+        owner_sig_ref: "sig:ed25519:0123456789abcdef0123456789abcdef",
+        settled_at_s: 1798593101,
+    })
+    assert r_wrong_prefix == .Err(RealMoneyEscrowError.PasskeyRequiredPay { approve_uri: "ce://approve" })
+
+    // Spoofed autonomous agent/bot passkey signatures
+    let spoofed_sigs: [str; 4] = [
+        "passkey:Pay:bot-ceo-autonomous-0123456789abcdef",
+        "passkey:Pay:agent-worker-signed-0123456789abcdef",
+        "passkey:Pay:auto-approve-0123456789abcdef",
+        "passkey:Pay:short123",
+    ]
+    for i in 0..spoofed_sigs.len() {
+        let r_spoof = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+            escrow_id: "esc-paylock-001",
+            verified_output_blake3: rm_sample_digest_a(),
+            owner_sig_ref: spoofed_sigs[i].clone(),
+            settled_at_s: 1798593102 + i,
+        })
+        assert r_spoof == .Err(RealMoneyEscrowError.PasskeyRequiredPay { approve_uri: "ce://approve" })
+    }
+
+    // Escrow must remain Funded and unsettled
+    assert ledger.settlements.len() == 0
+    assert ledger.escrows[0].status == RealMoneyEscrowStatus.Funded
+}
+
+test "real_money invariant 2: missing or mismatched wasm_output_blake3 delivery proof fails closed" {
+    let ledger = new_real_money_escrow_ledger()
+    let req = rm_sample_escrow_req("esc-proof-002", RealMoneyCurrency.Kes, 58050, PaymentRail.MpesaKes)
+    let _opened = open_metered_compute_escrow(mut ledger, req)?
+
+    let valid_hw_sig = "passkey:Pay:touchid:hw9f8e7d6c5b4a39281706"
+
+    // Empty proof
+    let r_empty = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-proof-002",
+        verified_output_blake3: "",
+        owner_sig_ref: valid_hw_sig.clone(),
+        settled_at_s: 1798593200,
+    })
+    assert r_empty == .Err(RealMoneyEscrowError.DeliveryProofMismatch)
+
+    // All-zero forged proof
+    let r_zeros = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-proof-002",
+        verified_output_blake3: "0000000000000000000000000000000000000000000000000000000000000000",
+        owner_sig_ref: valid_hw_sig.clone(),
+        settled_at_s: 1798593201,
+    })
+    assert r_zeros == .Err(RealMoneyEscrowError.DeliveryProofMismatch)
+
+    // Mismatched valid 64-hex proof
+    let r_mismatch = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-proof-002",
+        verified_output_blake3: rm_sample_digest_b(),
+        owner_sig_ref: valid_hw_sig.clone(),
+        settled_at_s: 1798593202,
+    })
+    assert r_mismatch == .Err(RealMoneyEscrowError.DeliveryProofMismatch)
+    assert ledger.settlements.len() == 0
+}
+
+test "real_money invariants 3 & 6: verified execution + hardware passkey settles deterministically & blocks double-spend" {
+    let ledger = new_real_money_escrow_ledger()
+    let req = rm_sample_escrow_req("esc-b2b-usd-003", RealMoneyCurrency.Usd, 49999, PaymentRail.StripeUsd)
+    let opened = open_metered_compute_escrow(mut ledger, req)?
+    assert opened.status == RealMoneyEscrowStatus.Funded
+
+    // Opening a duplicate escrow_id must fail closed
+    let dup_req = rm_sample_escrow_req("ESC-B2B-USD-003", RealMoneyCurrency.Usd, 49999, PaymentRail.StripeUsd)
+    assert (try open_metered_compute_escrow(mut ledger, dup_req)) == .Err(RealMoneyEscrowError.DoubleSpendRejected)
+
+    // Settle with valid verified BLAKE3 output proof & hardware TouchID Pay signature
+    let receipt = settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-b2b-usd-003",
+        verified_output_blake3: "blake3:${rm_sample_digest_a()}",
+        owner_sig_ref: "passkey:Pay:touchid:leif-se-enclave-9a8b7c6d",
+        settled_at_s: 1798593300,
+    })?
+
+    assert receipt.settlement_cid.starts_with("blake3:")
+    assert receipt.receipt_blake3.len() == 64
+    assert receipt.gross_minor == 49999
+    assert receipt.payouts_sum_minor == 49999
+    assert receipt.rail_adapter_uri == "ce://pay-stripe"
+    assert receipt.approve_uri == "ce://approve"
+    assert receipt.accounting_entry.ledger_uri == "ce://accounting"
+    assert receipt.accounting_entry.selective_disclosure_only
+    assert receipt.accounting_entry.debit_account_bas == "1930"
+    assert receipt.accounting_entry.credit_account_bas == "3011"
+    assert receipt.accounting_entry.entry_blake3.len() == 64
+    assert verify_settlement_receipt_digest(receipt)
+
+    // Verify exact remainder assignment: 7000/2000/1000 bps of 49999 -> floor 34999 + 9999 + 4999 = 49997, rem = 2 -> primary gets 35001
+    assert receipt.payouts[0].amount_minor == 35001
+    assert receipt.payouts[0].remainder_minor == 2
+    assert receipt.payouts[1].amount_minor == 9999
+    assert receipt.payouts[2].amount_minor == 4999
+
+    // JSON roundtrip determinism check
+    let encoded = std.json.encode(receipt)
+    let decoded = std.json.decode<RealMoneySettlementReceipt>(encoded)?
+    assert decoded == receipt
+    assert verify_settlement_receipt_digest(decoded)
+
+    // Replaying settlement on already-settled escrow_id MUST fail closed with DoubleSpendRejected
+    let replay = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-b2b-usd-003",
+        verified_output_blake3: rm_sample_digest_a(),
+        owner_sig_ref: "passkey:Pay:touchid:leif-se-enclave-9a8b7c6d",
+        settled_at_s: 1798593305,
+    })
+    assert replay == .Err(RealMoneyEscrowError.DoubleSpendRejected)
+
+    // Replaying with different case also fails closed
+    let replay_case = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "ESC-B2B-USD-003",
+        verified_output_blake3: rm_sample_digest_a(),
+        owner_sig_ref: "passkey:Pay:touchid:leif-se-enclave-9a8b7c6d",
+        settled_at_s: 1798593306,
+    })
+    assert replay_case == .Err(RealMoneyEscrowError.DoubleSpendRejected)
+}
+
+test "real_money invariant 4: payment rail currency mismatch, self-trade, and secret leaks fail closed" {
+    let ledger = new_real_money_escrow_ledger()
+
+    // SwishSek requires SEK, not USD
+    let bad_rail = rm_sample_escrow_req("esc-bad-rail", RealMoneyCurrency.Usd, 10000, PaymentRail.SwishSek)
+    assert (try open_metered_compute_escrow(mut ledger, bad_rail)) == .Err(RealMoneyEscrowError.PaymentRailCurrencyMismatch)
+
+    // MpesaKes requires KES, not EUR
+    let bad_mpesa = rm_sample_escrow_req("esc-bad-mpesa", RealMoneyCurrency.Eur, 10000, PaymentRail.MpesaKes)
+    assert (try open_metered_compute_escrow(mut ledger, bad_mpesa)) == .Err(RealMoneyEscrowError.PaymentRailCurrencyMismatch)
+
+    // Negative / zero gross_minor fail closed
+    let neg_gross = rm_sample_escrow_req("esc-neg-gross", RealMoneyCurrency.Sek, -500, PaymentRail.SwishSek)
+    assert (try open_metered_compute_escrow(mut ledger, neg_gross)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+    let zero_gross = rm_sample_escrow_req("esc-zero-gross", RealMoneyCurrency.Sek, 0, PaymentRail.SwishSek)
+    assert (try open_metered_compute_escrow(mut ledger, zero_gross)) == .Err(RealMoneyEscrowError.NonPositiveAmount)
+
+    // Self-trade wash-billing (buyer == seller or buyer == host) fails closed
+    let self_trade = MeteredComputeEscrowRequest {
+        escrow_id: "esc-self-trade",
+        buyer_did: "did:ce:HOST-STOCKHOLM-GPU01",
+        buyer_legal_cid: "b3:0123456789abcdef0123456789abcdef",
+        seller_did: "did:ce:vendor-nairobi-vision",
+        host_did: "did:ce:host-stockholm-gpu01",
+        wasm_job_cid: "cid:wasm-job-self",
+        wasm_output_blake3: rm_sample_digest_a(),
+        fuel_used: 100000,
+        wall_ms: 500,
+        currency: RealMoneyCurrency.Usd,
+        gross_minor: 5000,
+        payment_rail: PaymentRail.StripeUsd,
+        splits: rm_sample_splits(),
+        created_at_s: 1798593400,
+    }
+    assert (try open_metered_compute_escrow(mut ledger, self_trade)) == .Err(RealMoneyEscrowError.SelfTradeRejected)
+
+    // Loopback URL or secret prefix embedded in job CID fails closed
+    let secret_req = MeteredComputeEscrowRequest {
+        escrow_id: "esc-secret-leak",
+        buyer_did: "did:ce:company-nordic-robotics",
+        buyer_legal_cid: "b3:0123456789abcdef0123456789abcdef",
+        seller_did: "did:ce:vendor-nairobi-vision",
+        host_did: "did:ce:host-stockholm-gpu01",
+        wasm_job_cid: "sk-live-secret1234567890",
+        wasm_output_blake3: rm_sample_digest_a(),
+        fuel_used: 100000,
+        wall_ms: 500,
+        currency: RealMoneyCurrency.Usd,
+        gross_minor: 5000,
+        payment_rail: PaymentRail.StripeUsd,
+        splits: rm_sample_splits(),
+        created_at_s: 1798593401,
+    }
+    assert (try open_metered_compute_escrow(mut ledger, secret_req)) == .Err(RealMoneyEscrowError.SecretOrLoopbackRejected)
+}
+
+test "real_money invariant 5: Byzantine 2-of-3 compute mismatch refunds buyer and slashes cheating host" {
+    let ledger = new_real_money_escrow_ledger()
+    let req = rm_sample_escrow_req("esc-byz-005", RealMoneyCurrency.Eur, 84000, PaymentRail.SepaInvoice)
+    let _opened = open_metered_compute_escrow(mut ledger, req)?
+
+    // Honest host protection: if 2-of-3 independent verifiers agree with host, dispute fails closed
+    let honest_panel: Vec<QuorumAttestation> = [
+        QuorumAttestation { verifier_did: "did:ce:verifier-berlin-01", output_blake3: rm_sample_digest_a(), fuel_used: 2450000, wall_ms: 1840 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-nairobi-02", output_blake3: rm_sample_digest_a(), fuel_used: 2450000, wall_ms: 1860 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-tokyo-03", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1855 },
+    ]
+    let false_dispute = try resolve_byzantine_compute_dispute(mut ledger, ByzantineDisputeRequest {
+        escrow_id: "esc-byz-005",
+        attestations: honest_panel,
+        host_slash_bps: 2500,
+        disputed_at_s: 1798593500,
+    })
+    assert false_dispute == .Err(RealMoneyEscrowError.NoByzantineMismatch)
+
+    // Host self-verification attempt fails closed
+    let self_verify_panel: Vec<QuorumAttestation> = [
+        QuorumAttestation { verifier_did: "did:ce:host-stockholm-gpu01", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1840 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-nairobi-02", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1860 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-tokyo-03", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1855 },
+    ]
+    assert (try resolve_byzantine_compute_dispute(mut ledger, ByzantineDisputeRequest {
+        escrow_id: "esc-byz-005",
+        attestations: self_verify_panel,
+        host_slash_bps: 2500,
+        disputed_at_s: 1798593501,
+    })) == .Err(RealMoneyEscrowError.InvalidQuorumPanel)
+
+    // Real Byzantine mismatch: 2-of-3 independent verifiers prove honest hash B while host submitted forged hash A
+    let mismatch_panel: Vec<QuorumAttestation> = [
+        QuorumAttestation { verifier_did: "did:ce:verifier-berlin-01", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1840 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-nairobi-02", output_blake3: rm_sample_digest_b(), fuel_used: 2450000, wall_ms: 1860 },
+        QuorumAttestation { verifier_did: "did:ce:verifier-tokyo-03", output_blake3: rm_sample_digest_c(), fuel_used: 2450000, wall_ms: 1855 },
+    ]
+    let refund = resolve_byzantine_compute_dispute(mut ledger, ByzantineDisputeRequest {
+        escrow_id: "esc-byz-005",
+        attestations: mismatch_panel,
+        host_slash_bps: 2500,
+        disputed_at_s: 1798593510,
+    })?
+
+    assert refund.refund_cid.starts_with("blake3:")
+    assert refund.receipt_blake3.len() == 64
+    assert refund.buyer_refund_minor == 84000
+    assert refund.host_slash_bps == 2500
+    assert refund.host_slash_minor == 21000
+    assert refund.quorum_consensus_blake3 == "blake3:${rm_sample_digest_b()}"
+    assert refund.matching_verifiers == 0
+    assert refund.disagreeing_verifiers == 3
+    assert refund.approve_uri == "ce://approve"
+    assert refund.accounting_entry.ledger_uri == "ce://accounting"
+    assert refund.accounting_entry.entry_kind == "ByzantineDisputeRefundAndSlash"
+    assert ledger.escrows[0].status == RealMoneyEscrowStatus.DisputedRefunded
+
+    // Disputed/refunded escrow can NEVER be settled later (DoubleSpendRejected)
+    let after_refund = try settle_real_money_escrow(mut ledger, SettleEscrowRequest {
+        escrow_id: "esc-byz-005",
+        verified_output_blake3: rm_sample_digest_a(),
+        owner_sig_ref: "passkey:Pay:touchid:leif-se-enclave-9a8b7c6d",
+        settled_at_s: 1798593520,
+    })
+    assert after_refund == .Err(RealMoneyEscrowError.DoubleSpendRejected)
+}
+
+test "multi-company B2B federated agent networks settle across all 5 rails (Stripe USD/EUR, Swish SEK, M-Pesa KES, SEPA)" {
+    let ledger = new_real_money_escrow_ledger()
+    let hw_sig = "passkey:Pay:webauthn:yubikey-5c-nfc-ab12cd34ef56"
+
+    let r1 = open_metered_compute_escrow(mut ledger, rm_sample_escrow_req("b2b-rail-stripe-usd", RealMoneyCurrency.Usd, 19900, PaymentRail.StripeUsd))?
+    let r2 = open_metered_compute_escrow(mut ledger, rm_sample_escrow_req("b2b-rail-stripe-eur", RealMoneyCurrency.Eur, 29550, PaymentRail.StripeEur))?
+    let r3 = open_metered_compute_escrow(mut ledger, rm_sample_escrow_req("b2b-rail-swish-sek", RealMoneyCurrency.Sek, 349900, PaymentRail.SwishSek))?
+    let r4 = open_metered_compute_escrow(mut ledger, rm_sample_escrow_req("b2b-rail-mpesa-kes", RealMoneyCurrency.Kes, 1285000, PaymentRail.MpesaKes))?
+    let r5 = open_metered_compute_escrow(mut ledger, rm_sample_escrow_req("b2b-rail-sepa-eur", RealMoneyCurrency.Eur, 1450000, PaymentRail.SepaInvoice))?
+
+    assert r1.payment_rail == PaymentRail.StripeUsd
+    assert r2.payment_rail == PaymentRail.StripeEur
+    assert r3.payment_rail == PaymentRail.SwishSek
+    assert r4.payment_rail == PaymentRail.MpesaKes
+    assert r5.payment_rail == PaymentRail.SepaInvoice
+
+    let s1 = settle_real_money_escrow(mut ledger, SettleEscrowRequest { escrow_id: "b2b-rail-stripe-usd", verified_output_blake3: rm_sample_digest_a(), owner_sig_ref: hw_sig.clone(), settled_at_s: 1798593601 })?
+    let s2 = settle_real_money_escrow(mut ledger, SettleEscrowRequest { escrow_id: "b2b-rail-stripe-eur", verified_output_blake3: rm_sample_digest_a(), owner_sig_ref: hw_sig.clone(), settled_at_s: 1798593602 })?
+    let s3 = settle_real_money_escrow(mut ledger, SettleEscrowRequest { escrow_id: "b2b-rail-swish-sek", verified_output_blake3: rm_sample_digest_a(), owner_sig_ref: hw_sig.clone(), settled_at_s: 1798593603 })?
+    let s4 = settle_real_money_escrow(mut ledger, SettleEscrowRequest { escrow_id: "b2b-rail-mpesa-kes", verified_output_blake3: rm_sample_digest_a(), owner_sig_ref: hw_sig.clone(), settled_at_s: 1798593604 })?
+    let s5 = settle_real_money_escrow(mut ledger, SettleEscrowRequest { escrow_id: "b2b-rail-sepa-eur", verified_output_blake3: rm_sample_digest_a(), owner_sig_ref: hw_sig.clone(), settled_at_s: 1798593605 })?
+
+    assert s1.rail_adapter_uri == "ce://pay-stripe" && verify_settlement_receipt_digest(s1)
+    assert s2.rail_adapter_uri == "ce://pay-stripe" && verify_settlement_receipt_digest(s2)
+    assert s3.rail_adapter_uri == "ce://swish-payment" && verify_settlement_receipt_digest(s3)
+    assert s4.rail_adapter_uri == "ce://pay-mpesa" && verify_settlement_receipt_digest(s4)
+    assert s5.rail_adapter_uri == "ce://accounting" && verify_settlement_receipt_digest(s5)
+
+    // All 5 settlement CIDs must be unique deterministic BLAKE3 digests
+    assert s1.settlement_cid != s2.settlement_cid
+    assert s2.settlement_cid != s3.settlement_cid
+    assert s3.settlement_cid != s4.settlement_cid
+    assert s4.settlement_cid != s5.settlement_cid
+    assert ledger.settlements.len() == 5
+
+    // Tampered settlement receipt must fail BLAKE3 digest verification
+    let tampered = RealMoneySettlementReceipt {
+        settlement_cid: s1.settlement_cid.clone(),
+        receipt_blake3: s1.receipt_blake3.clone(),
+        escrow_id: s1.escrow_id.clone(),
+        buyer_did: s1.buyer_did.clone(),
+        buyer_legal_cid: s1.buyer_legal_cid.clone(),
+        seller_did: s1.seller_did.clone(),
+        host_did: s1.host_did.clone(),
+        wasm_job_cid: s1.wasm_job_cid.clone(),
+        wasm_output_blake3: s1.wasm_output_blake3.clone(),
+        fuel_used: s1.fuel_used,
+        wall_ms: s1.wall_ms,
+        currency: s1.currency,
+        gross_minor: s1.gross_minor + 1,
+        payment_rail: s1.payment_rail,
+        rail_adapter_uri: s1.rail_adapter_uri.clone(),
+        idempotency_key: s1.idempotency_key.clone(),
+        owner_sig_ref: s1.owner_sig_ref.clone(),
+        approve_uri: s1.approve_uri.clone(),
+        payouts: s1.payouts,
+        payouts_sum_minor: s1.payouts_sum_minor,
+        accounting_entry: s1.accounting_entry,
+        settled_at_s: s1.settled_at_s,
+    }
+    assert !verify_settlement_receipt_digest(tampered)
+}

@@ -1,0 +1,1260 @@
+namespace ce_market_commerce
+
+// Airbnb-for-Compute Metered Escrow & Multi-Company B2B Real-Money Settlement Engine (Blood 0.0.26).
+// Pure, deterministic, zero-float, zero-host-IO (`caps: []`) commerce core enforcing:
+// - Checked `i64` minor-unit arithmetic across USD (cents), EUR (cents), SEK (ore), KES (cents)
+// - Multi-vendor B2B revenue splits summing to exact 10000 bps with deterministic primary remainder
+// - Metered WASM compute proof binding (`wasm_job_cid`, `wasm_output_blake3`, `fuel_used`, `wall_ms`)
+// - Fail-closed hardware `Pay` passkey gate (`passkey:Pay:*` -> `PasskeyRequiredPay { approve_uri: "ce://approve" }`)
+// - Double-settlement / replay rejection (`DoubleSpendRejected`)
+// - Byzantine 2-of-3 compute dispute refund + host slash receipt
+// - Deterministic BLAKE3 settlement receipts + selective-disclosure `ce://accounting` ledger entries
+
+pub const REAL_MONEY_BPS_DENOM: i64 = 10000
+pub const REAL_MONEY_FUEL_UNIT: u64 = 1000000
+pub const REAL_MONEY_MS_PER_SEC: u64 = 1000
+pub const REAL_MONEY_APPROVE_URI: str = "ce://approve"
+pub const REAL_MONEY_ACCOUNTING_URI: str = "ce://accounting"
+pub const REAL_MONEY_PASSKEY_PAY_PREFIX: str = "passkey:Pay:"
+pub const REAL_MONEY_MIN_SIG_SUFFIX_LEN: u64 = 16
+pub const REAL_MONEY_BYZANTINE_QUORUM: u64 = 2
+pub const REAL_MONEY_BYZANTINE_PANEL: u64 = 3
+pub const REAL_MONEY_DIGEST_HEX_LEN: u64 = 64
+
+/// Supported real-money settlement currencies in minor units (zero floats).
+@derive(Copy, Eq, std.Json)
+pub enum RealMoneyCurrency {
+    Usd,
+    Eur,
+    Sek,
+    Kes,
+}
+
+/// Real-money settlement rails bound strictly to their native settlement currency.
+@derive(Copy, Eq, std.Json)
+pub enum PaymentRail {
+    StripeUsd,
+    StripeEur,
+    SwishSek,
+    MpesaKes,
+    SepaInvoice,
+}
+
+/// Checked signed-integer minor-unit monetary value (USD cents, EUR cents, SEK ore, KES cents).
+@derive(Copy, Eq, std.Json)
+pub struct RealMoneyAmount {
+    pub minor: i64,
+    pub currency: RealMoneyCurrency,
+}
+
+/// Lifecycle state of a metered real-money compute/B2B escrow.
+@derive(Copy, Eq, std.Json)
+pub enum RealMoneyEscrowStatus {
+    Funded,
+    Settled,
+    DisputedRefunded,
+}
+
+/// Fail-closed error taxonomy for real-money compute & B2B escrow settlement.
+@derive(Eq, std.Json)
+pub enum RealMoneyEscrowError {
+    NonPositiveAmount,
+    NegativeRate,
+    ArithmeticOverflow,
+    CurrencyMismatch,
+    PaymentRailCurrencyMismatch,
+    InvalidSplitBps,
+    InvalidSplitPrimary,
+    DuplicateSplitRecipient,
+    InvalidActorDid,
+    InvalidLegalCid,
+    InvalidJobProof,
+    SelfTradeRejected,
+    SecretOrLoopbackRejected,
+    PasskeyRequiredPay { approve_uri: str },
+    DeliveryProofMismatch,
+    DoubleSpendRejected,
+    EscrowNotFound,
+    InvalidEscrowState,
+    InvalidQuorumPanel,
+    NoByzantineMismatch,
+    InvalidSlashBps,
+}
+
+/// Input request for deterministic ceiling-rounded metered compute pricing in minor units.
+@derive(Copy, Eq, std.Json)
+pub struct MeteredComputeQuoteRequest {
+    pub fuel_used: u64,
+    pub wall_ms: u64,
+    pub rate_minor_per_1m_fuel: i64,
+    pub rate_minor_per_sec: i64,
+    pub min_charge_minor: i64,
+    pub currency: RealMoneyCurrency,
+}
+
+/// Multi-vendor B2B revenue split specification (`bps` across all entries must sum to 10000).
+@derive(Eq, std.Json)
+pub struct RevenueSplitSpec {
+    pub recipient_did: str,
+    pub role: str,
+    pub bps: i64,
+    pub is_primary: bool,
+}
+
+/// Exact integer payout line item generated from `compute_b2b_revenue_splits`.
+@derive(Eq, std.Json)
+pub struct VendorPayoutLine {
+    pub recipient_did: str,
+    pub role: str,
+    pub bps: i64,
+    pub amount_minor: i64,
+    pub remainder_minor: i64,
+    pub currency: RealMoneyCurrency,
+}
+
+/// Request to open and fund a metered compute / B2B capability escrow record.
+@derive(Eq, std.Json)
+pub struct MeteredComputeEscrowRequest {
+    pub escrow_id: str,
+    pub buyer_did: str,
+    pub buyer_legal_cid: str,
+    pub seller_did: str,
+    pub host_did: str,
+    pub wasm_job_cid: str,
+    pub wasm_output_blake3: str,
+    pub fuel_used: u64,
+    pub wall_ms: u64,
+    pub currency: RealMoneyCurrency,
+    pub gross_minor: i64,
+    pub payment_rail: PaymentRail,
+    pub splits: Vec<RevenueSplitSpec>,
+    pub created_at_s: u64,
+}
+
+/// Persisted metered compute & B2B escrow entry inside `RealMoneyEscrowLedger`.
+@derive(Eq, std.Json)
+pub struct MeteredComputeEscrow {
+    pub escrow_id: str,
+    pub buyer_did: str,
+    pub buyer_legal_cid: str,
+    pub seller_did: str,
+    pub host_did: str,
+    pub wasm_job_cid: str,
+    pub wasm_output_blake3: str,
+    pub fuel_used: u64,
+    pub wall_ms: u64,
+    pub currency: RealMoneyCurrency,
+    pub gross_minor: i64,
+    pub payment_rail: PaymentRail,
+    pub owner_sig_ref: str,
+    pub splits: Vec<RevenueSplitSpec>,
+    pub status: RealMoneyEscrowStatus,
+    pub created_at_s: u64,
+    pub updated_at_s: u64,
+}
+
+/// Request to settle a verified metered compute escrow with hardware `Pay` passkey proof.
+@derive(Eq, std.Json)
+pub struct SettleEscrowRequest {
+    pub escrow_id: str,
+    pub verified_output_blake3: str,
+    pub owner_sig_ref: str,
+    pub settled_at_s: u64,
+}
+
+/// Independent verifier observation used for Byzantine 2-of-3 compute dispute resolution.
+@derive(Eq, std.Json)
+pub struct QuorumAttestation {
+    pub verifier_did: str,
+    pub output_blake3: str,
+    pub fuel_used: u64,
+    pub wall_ms: u64,
+}
+
+/// Request to adjudicate a disputed compute execution via 2-of-3 Byzantine quorum.
+@derive(Eq, std.Json)
+pub struct ByzantineDisputeRequest {
+    pub escrow_id: str,
+    pub attestations: Vec<QuorumAttestation>,
+    pub host_slash_bps: i64,
+    pub disputed_at_s: u64,
+}
+
+/// Selective-disclosure double-entry bookkeeping record targeting `ce://accounting`.
+/// Carries only legal entity CIDs and settlement hashes — never raw personal IDs or IBANs.
+@derive(Eq, std.Json)
+pub struct AccountingLedgerEntry {
+    pub ledger_uri: str,
+    pub entry_id: str,
+    pub entry_kind: str,
+    pub escrow_id: str,
+    pub buyer_legal_cid: str,
+    pub seller_did: str,
+    pub host_did: str,
+    pub payment_rail: PaymentRail,
+    pub currency: RealMoneyCurrency,
+    pub gross_minor: i64,
+    pub debit_account_bas: str,
+    pub credit_account_bas: str,
+    pub settlement_cid: str,
+    pub selective_disclosure_only: bool,
+    pub recorded_at_s: u64,
+    pub entry_blake3: str,
+}
+
+/// Deterministic BLAKE3 real-money settlement receipt ready for payment rail adapters
+/// (`StripeUsd`, `StripeEur`, `SwishSek`, `MpesaKes`, `SepaInvoice`) and `ce://accounting`.
+@derive(Eq, std.Json)
+pub struct RealMoneySettlementReceipt {
+    pub settlement_cid: str,
+    pub receipt_blake3: str,
+    pub escrow_id: str,
+    pub buyer_did: str,
+    pub buyer_legal_cid: str,
+    pub seller_did: str,
+    pub host_did: str,
+    pub wasm_job_cid: str,
+    pub wasm_output_blake3: str,
+    pub fuel_used: u64,
+    pub wall_ms: u64,
+    pub currency: RealMoneyCurrency,
+    pub gross_minor: i64,
+    pub payment_rail: PaymentRail,
+    pub rail_adapter_uri: str,
+    pub idempotency_key: str,
+    pub owner_sig_ref: str,
+    pub approve_uri: str,
+    pub payouts: Vec<VendorPayoutLine>,
+    pub payouts_sum_minor: i64,
+    pub accounting_entry: AccountingLedgerEntry,
+    pub settled_at_s: u64,
+}
+
+/// Deterministic buyer refund + cheating-host slash receipt for a Byzantine 2-of-3 mismatch.
+@derive(Eq, std.Json)
+pub struct DisputeRefundAndSlashReceipt {
+    pub refund_cid: str,
+    pub receipt_blake3: str,
+    pub escrow_id: str,
+    pub buyer_did: str,
+    pub buyer_legal_cid: str,
+    pub host_did: str,
+    pub currency: RealMoneyCurrency,
+    pub payment_rail: PaymentRail,
+    pub buyer_refund_minor: i64,
+    pub host_slash_bps: i64,
+    pub host_slash_minor: i64,
+    pub host_submitted_blake3: str,
+    pub quorum_consensus_blake3: str,
+    pub matching_verifiers: u64,
+    pub disagreeing_verifiers: u64,
+    pub approve_uri: str,
+    pub accounting_entry: AccountingLedgerEntry,
+    pub resolved_at_s: u64,
+}
+
+/// Stateful fail-closed real-money escrow ledger enforcing single-settlement replay protection.
+@derive(Eq, std.Json)
+pub struct RealMoneyEscrowLedger {
+    pub escrows: Vec<MeteredComputeEscrow>,
+    pub finalized_ids: Vec<str>,
+    pub settlements: Vec<RealMoneySettlementReceipt>,
+    pub disputes: Vec<DisputeRefundAndSlashReceipt>,
+}
+
+/// Returns the canonical ISO 4217 currency code (`"USD"`, `"EUR"`, `"SEK"`, `"KES"`).
+pub fn real_money_currency_code(c: RealMoneyCurrency) -> str {
+    match c {
+        .Usd => "USD",
+        .Eur => "EUR",
+        .Sek => "SEK",
+        .Kes => "KES",
+    }
+}
+
+/// Returns the canonical minor-unit label (`"cents"` or `"ore"`).
+pub fn real_money_minor_unit_name(c: RealMoneyCurrency) -> str {
+    match c {
+        .Usd => "cents",
+        .Eur => "cents",
+        .Sek => "ore",
+        .Kes => "cents",
+    }
+}
+
+/// Bridges the legacy `Currency` (`Usd`, `Kes`, `Eur`) into `RealMoneyCurrency`.
+pub fn real_money_from_market_currency(c: Currency) -> RealMoneyCurrency {
+    match c {
+        .Usd => RealMoneyCurrency.Usd,
+        .Kes => RealMoneyCurrency.Kes,
+        .Eur => RealMoneyCurrency.Eur,
+    }
+}
+
+/// Returns the exact required settlement currency for each `PaymentRail`.
+pub fn payment_rail_currency(rail: PaymentRail) -> RealMoneyCurrency {
+    match rail {
+        .StripeUsd => RealMoneyCurrency.Usd,
+        .StripeEur => RealMoneyCurrency.Eur,
+        .SwishSek => RealMoneyCurrency.Sek,
+        .MpesaKes => RealMoneyCurrency.Kes,
+        .SepaInvoice => RealMoneyCurrency.Eur,
+    }
+}
+
+/// Returns the canonical rail identifier string.
+pub fn payment_rail_name(rail: PaymentRail) -> str {
+    match rail {
+        .StripeUsd => "stripe.usd",
+        .StripeEur => "stripe.eur",
+        .SwishSek => "swish.sek",
+        .MpesaKes => "mpesa.kes",
+        .SepaInvoice => "sepa.invoice",
+    }
+}
+
+/// Returns the canonical pure `ce://` adapter capability URI for each payment rail.
+pub fn payment_rail_adapter_uri(rail: PaymentRail) -> str {
+    match rail {
+        .StripeUsd => "ce://pay-stripe",
+        .StripeEur => "ce://pay-stripe",
+        .SwishSek => "ce://swish-payment",
+        .MpesaKes => "ce://pay-mpesa",
+        .SepaInvoice => "ce://accounting",
+    }
+}
+
+/// Checked `i64` addition; never traps or wraps on signed overflow.
+pub fn checked_add_i64(a: i64, b: i64) -> i64 fails { RealMoneyEscrowError } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail .ArithmeticOverflow
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail .ArithmeticOverflow
+    }
+    a + b
+}
+
+/// Checked `i64` subtraction; never traps or wraps on signed overflow.
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 fails { RealMoneyEscrowError } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail .ArithmeticOverflow
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail .ArithmeticOverflow
+    }
+    a - b
+}
+
+/// Checked `i64` multiplication; handles `std.i64.MIN` and all signed quadrants safely.
+pub fn checked_mul_i64(a: i64, b: i64) -> i64 fails { RealMoneyEscrowError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if (a == std.i64.MIN && b == -1) || (b == std.i64.MIN && a == -1) {
+        fail .ArithmeticOverflow
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > std.i64.MAX / b {
+                fail .ArithmeticOverflow
+            }
+        } else {
+            if b < std.i64.MIN / a {
+                fail .ArithmeticOverflow
+            }
+        }
+    } else {
+        if b > 0 {
+            if a < std.i64.MIN / b {
+                fail .ArithmeticOverflow
+            }
+        } else {
+            if a < std.i64.MAX / b {
+                fail .ArithmeticOverflow
+            }
+        }
+    }
+    a * b
+}
+
+/// Checked addition of two strictly positive `RealMoneyAmount` values in the same currency.
+pub fn checked_add_real_money(a: RealMoneyAmount, b: RealMoneyAmount) -> RealMoneyAmount fails { RealMoneyEscrowError } {
+    if a.currency != b.currency {
+        fail .CurrencyMismatch
+    }
+    if a.minor <= 0 || b.minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    let sum = checked_add_i64(a.minor, b.minor)?
+    RealMoneyAmount { minor: sum, currency: a.currency }
+}
+
+/// Checked subtraction of two positive `RealMoneyAmount` values (`a.minor > b.minor`).
+pub fn checked_sub_real_money(a: RealMoneyAmount, b: RealMoneyAmount) -> RealMoneyAmount fails { RealMoneyEscrowError } {
+    if a.currency != b.currency {
+        fail .CurrencyMismatch
+    }
+    if a.minor <= 0 || b.minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    if a.minor <= b.minor {
+        fail .NonPositiveAmount
+    }
+    let diff = checked_sub_i64(a.minor, b.minor)?
+    RealMoneyAmount { minor: diff, currency: a.currency }
+}
+
+/// Checked multiplication of a positive `RealMoneyAmount` by a strictly positive quantity.
+pub fn checked_mul_real_money(amount: RealMoneyAmount, qty: i64) -> RealMoneyAmount fails { RealMoneyEscrowError } {
+    if amount.minor <= 0 || qty <= 0 {
+        fail .NonPositiveAmount
+    }
+    let prod = checked_mul_i64(amount.minor, qty)?
+    RealMoneyAmount { minor: prod, currency: amount.currency }
+}
+
+priv fn rm_ceil_div_u64_to_i64(num: u64, denom: u64) -> i64 fails { RealMoneyEscrowError } {
+    let q = num / denom
+    let r = num % denom
+    let units = if r == 0 { q } else { q + 1 }
+    let max_i64_u64 = std.i64.MAX.to_u64()
+    if units > max_i64_u64 {
+        fail .ArithmeticOverflow
+    }
+    units.to_i64()
+}
+
+/// Deterministic ceiling-rounded integer minor-unit quote for metered WASM compute execution.
+/// Enforces positive fuel/wall-time, non-negative rates, checked `i64` arithmetic, and positive result.
+pub fn quote_metered_compute(req: MeteredComputeQuoteRequest) -> RealMoneyAmount fails { RealMoneyEscrowError } {
+    if req.fuel_used == 0 || req.wall_ms == 0 {
+        fail .InvalidJobProof
+    }
+    if req.rate_minor_per_1m_fuel < 0 || req.rate_minor_per_sec < 0 || req.min_charge_minor < 0 {
+        fail .NegativeRate
+    }
+    let fuel_units = rm_ceil_div_u64_to_i64(req.fuel_used, REAL_MONEY_FUEL_UNIT)?
+    let wall_secs = rm_ceil_div_u64_to_i64(req.wall_ms, REAL_MONEY_MS_PER_SEC)?
+    let fuel_cost = checked_mul_i64(fuel_units, req.rate_minor_per_1m_fuel)?
+    let wall_cost = checked_mul_i64(wall_secs, req.rate_minor_per_sec)?
+    let computed = checked_add_i64(fuel_cost, wall_cost)?
+    let final_minor = if computed >= req.min_charge_minor { computed } else { req.min_charge_minor }
+    if final_minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    RealMoneyAmount { minor: final_minor, currency: req.currency }
+}
+
+priv fn rm_hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// Computes the deterministic 64-hex lowercase BLAKE3-256 digest of `payload`.
+pub fn real_money_blake3_hex(payload: str) -> str {
+    let raw = std.bytes.of_str(payload)
+    let digest = std.hash.blake3(raw.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(rm_hex_nibble(b >> 4))
+        out.push_byte(rm_hex_nibble(b & 15))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
+priv fn rm_has_ctrl_or_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rm_is_safe_id_byte(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_upper = b >= 65 && b <= 90
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_upper || is_digit || b == 45 || b == 95 || b == 58 || b == 46
+}
+
+priv fn rm_validate_clean_field(s: str) fails { RealMoneyEscrowError } {
+    if s.trim().is_empty() || rm_has_ctrl_or_ws(s) {
+        fail .InvalidJobProof
+    }
+    if contains_secret_or_loopback(s) {
+        fail .SecretOrLoopbackRejected
+    }
+}
+
+priv fn rm_validate_did(did: str) fails { RealMoneyEscrowError } {
+    if !did.starts_with("did:ce:") || did.len() < 11 || rm_has_ctrl_or_ws(did) {
+        fail .InvalidActorDid
+    }
+    if contains_secret_or_loopback(did) {
+        fail .SecretOrLoopbackRejected
+    }
+    for i in 7..did.len() {
+        if !rm_is_safe_id_byte(did.byte(i)) {
+            fail .InvalidActorDid
+        }
+    }
+}
+
+priv fn rm_validate_legal_cid(cid: str) fails { RealMoneyEscrowError } {
+    let ok_prefix = cid.starts_with("b3:") || cid.starts_with("blake3:") || cid.starts_with("cid:")
+    if !ok_prefix || cid.len() < 12 || rm_has_ctrl_or_ws(cid) {
+        fail .InvalidLegalCid
+    }
+    if contains_secret_or_loopback(cid) {
+        fail .SecretOrLoopbackRejected
+    }
+    for i in 0..cid.len() {
+        if !rm_is_safe_id_byte(cid.byte(i)) {
+            fail .InvalidLegalCid
+        }
+    }
+}
+
+/// Validates and normalizes a non-zero 64-hex BLAKE3 digest (accepting `<64-hex>` or `blake3:<64-hex>`).
+/// Returns canonical lowercase `blake3:<64-hex>`, or fails closed with `DeliveryProofMismatch`.
+pub fn normalize_blake3_digest(raw: str) -> str fails { RealMoneyEscrowError } {
+    if raw.trim().is_empty() || rm_has_ctrl_or_ws(raw) {
+        fail .DeliveryProofMismatch
+    }
+    if contains_secret_or_loopback(raw) {
+        fail .SecretOrLoopbackRejected
+    }
+    let hex_part = if raw.starts_with("blake3:") {
+        raw[7..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if !is_valid_non_zero_hex(hex_part, REAL_MONEY_DIGEST_HEX_LEN) {
+        fail .DeliveryProofMismatch
+    }
+    "blake3:${ascii_lower(hex_part)}"
+}
+
+/// Enforces the hardware personal-signature `Pay` passkey lock (`passkey:Pay:<hardware-proof>`).
+/// Rejects empty, malformed, short, secret-bearing, or bot/agent-spoofed references with
+/// `RealMoneyEscrowError.PasskeyRequiredPay { approve_uri: "ce://approve" }`.
+pub fn validate_pay_passkey_sig(owner_sig_ref: str) fails { RealMoneyEscrowError } {
+    if owner_sig_ref.trim().is_empty() || rm_has_ctrl_or_ws(owner_sig_ref) {
+        fail .PasskeyRequiredPay { approve_uri: REAL_MONEY_APPROVE_URI }
+    }
+    if contains_secret_or_loopback(owner_sig_ref) {
+        fail .SecretOrLoopbackRejected
+    }
+    if !owner_sig_ref.starts_with(REAL_MONEY_PASSKEY_PAY_PREFIX) {
+        fail .PasskeyRequiredPay { approve_uri: REAL_MONEY_APPROVE_URI }
+    }
+    let suffix = owner_sig_ref[REAL_MONEY_PASSKEY_PAY_PREFIX.len()..owner_sig_ref.len()]
+    if suffix.len() < REAL_MONEY_MIN_SIG_SUFFIX_LEN {
+        fail .PasskeyRequiredPay { approve_uri: REAL_MONEY_APPROVE_URI }
+    }
+    for i in 0..suffix.len() {
+        if !rm_is_safe_id_byte(suffix.byte(i)) {
+            fail .PasskeyRequiredPay { approve_uri: REAL_MONEY_APPROVE_URI }
+        }
+    }
+    let low = ascii_lower(owner_sig_ref)
+    let is_bot_spoof = low.contains("bot")
+        || low.contains("agent")
+        || low.contains("auto")
+        || low.contains("spoof")
+        || low.contains("bypass")
+        || low.contains("self-signed")
+        || low.contains("forged")
+        || low.contains("mock")
+    if is_bot_spoof {
+        fail .PasskeyRequiredPay { approve_uri: REAL_MONEY_APPROVE_URI }
+    }
+}
+
+priv fn rm_bps_floor_i64(gross_minor: i64, bps: i64) -> i64 fails { RealMoneyEscrowError } {
+    if gross_minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    if bps < 0 || bps > REAL_MONEY_BPS_DENOM {
+        fail .InvalidSplitBps
+    }
+    let q = gross_minor / REAL_MONEY_BPS_DENOM
+    let r = gross_minor % REAL_MONEY_BPS_DENOM
+    let hi = checked_mul_i64(q, bps)?
+    let lo = (r * bps) / REAL_MONEY_BPS_DENOM
+    checked_add_i64(hi, lo)?
+}
+
+/// Computes exact multi-vendor B2B revenue splits in checked `i64` minor units.
+/// Enforces:
+/// - `gross_minor > 0`
+/// - `specs` non-empty, each `bps` in `1..=10000`, `sum(bps) == 10000`
+/// - Unique valid `did:ce:...` recipients and strictly one `is_primary == true` vendor
+/// - Deterministic integer remainder assigned to the primary vendor so `sum(payouts) == gross_minor` ALWAYS.
+pub fn compute_b2b_revenue_splits(
+    gross_minor: i64,
+    currency: RealMoneyCurrency,
+    specs: [RevenueSplitSpec],
+) -> Vec<VendorPayoutLine> fails { RealMoneyEscrowError } {
+    if gross_minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    if specs.is_empty() {
+        fail .InvalidSplitBps
+    }
+
+    let bps_sum: i64 = 0
+    let primary_count: u64 = 0
+    let primary_idx: u64 = 0
+    let seen_dids: Vec<str> = []
+
+    for i in 0..specs.len() {
+        let s: view RevenueSplitSpec = specs[i]
+        rm_validate_did(s.recipient_did)?
+        if s.role.trim().is_empty() || rm_has_ctrl_or_ws(s.role) {
+            fail .InvalidSplitBps
+        }
+        if contains_secret_or_loopback(s.role) {
+            fail .SecretOrLoopbackRejected
+        }
+        if s.bps <= 0 || s.bps > REAL_MONEY_BPS_DENOM {
+            fail .InvalidSplitBps
+        }
+        let norm_did = ascii_lower(s.recipient_did.trim())
+        for j in 0..seen_dids.len() {
+            if seen_dids[j] == norm_did {
+                fail .DuplicateSplitRecipient
+            }
+        }
+        seen_dids.push(norm_did)
+        bps_sum = checked_add_i64(bps_sum, s.bps)?
+        if s.is_primary {
+            primary_count += 1
+            primary_idx = i
+        }
+    }
+
+    if bps_sum != REAL_MONEY_BPS_DENOM {
+        fail .InvalidSplitBps
+    }
+    if primary_count != 1 {
+        fail .InvalidSplitPrimary
+    }
+
+    let base_shares: Vec<i64> = []
+    let base_sum: i64 = 0
+    for i in 0..specs.len() {
+        let share = rm_bps_floor_i64(gross_minor, specs[i].bps)?
+        base_shares.push(share)
+        base_sum = checked_add_i64(base_sum, share)?
+    }
+
+    let remainder = checked_sub_i64(gross_minor, base_sum)?
+    let out: Vec<VendorPayoutLine> = []
+    let verify_sum: i64 = 0
+
+    for i in 0..specs.len() {
+        let s: view RevenueSplitSpec = specs[i]
+        let rem = if i == primary_idx { remainder } else { 0 }
+        let payout = checked_add_i64(base_shares[i], rem)?
+        verify_sum = checked_add_i64(verify_sum, payout)?
+        out.push(VendorPayoutLine {
+            recipient_did: s.recipient_did.clone(),
+            role: s.role.clone(),
+            bps: s.bps,
+            amount_minor: payout,
+            remainder_minor: rem,
+            currency: currency,
+        })
+    }
+
+    if verify_sum != gross_minor {
+        fail .ArithmeticOverflow
+    }
+    out
+}
+
+priv fn rm_clone_splits(specs: [RevenueSplitSpec]) -> Vec<RevenueSplitSpec> {
+    let out: Vec<RevenueSplitSpec> = []
+    for i in 0..specs.len() {
+        let s: view RevenueSplitSpec = specs[i]
+        out.push(RevenueSplitSpec {
+            recipient_did: s.recipient_did.clone(),
+            role: s.role.clone(),
+            bps: s.bps,
+            is_primary: s.is_primary,
+        })
+    }
+    out
+}
+
+priv fn rm_clone_escrow(e: view MeteredComputeEscrow) -> MeteredComputeEscrow {
+    MeteredComputeEscrow {
+        escrow_id: e.escrow_id.clone(),
+        buyer_did: e.buyer_did.clone(),
+        buyer_legal_cid: e.buyer_legal_cid.clone(),
+        seller_did: e.seller_did.clone(),
+        host_did: e.host_did.clone(),
+        wasm_job_cid: e.wasm_job_cid.clone(),
+        wasm_output_blake3: e.wasm_output_blake3.clone(),
+        fuel_used: e.fuel_used,
+        wall_ms: e.wall_ms,
+        currency: e.currency,
+        gross_minor: e.gross_minor,
+        payment_rail: e.payment_rail,
+        owner_sig_ref: e.owner_sig_ref.clone(),
+        splits: rm_clone_splits(e.splits.view_of()),
+        status: e.status,
+        created_at_s: e.created_at_s,
+        updated_at_s: e.updated_at_s,
+    }
+}
+
+priv fn rm_clone_payouts(lines: [VendorPayoutLine]) -> Vec<VendorPayoutLine> {
+    let out: Vec<VendorPayoutLine> = []
+    for i in 0..lines.len() {
+        let p: view VendorPayoutLine = lines[i]
+        out.push(VendorPayoutLine {
+            recipient_did: p.recipient_did.clone(),
+            role: p.role.clone(),
+            bps: p.bps,
+            amount_minor: p.amount_minor,
+            remainder_minor: p.remainder_minor,
+            currency: p.currency,
+        })
+    }
+    out
+}
+
+priv fn rm_clone_accounting(a: view AccountingLedgerEntry) -> AccountingLedgerEntry {
+    AccountingLedgerEntry {
+        ledger_uri: a.ledger_uri.clone(),
+        entry_id: a.entry_id.clone(),
+        entry_kind: a.entry_kind.clone(),
+        escrow_id: a.escrow_id.clone(),
+        buyer_legal_cid: a.buyer_legal_cid.clone(),
+        seller_did: a.seller_did.clone(),
+        host_did: a.host_did.clone(),
+        payment_rail: a.payment_rail,
+        currency: a.currency,
+        gross_minor: a.gross_minor,
+        debit_account_bas: a.debit_account_bas.clone(),
+        credit_account_bas: a.credit_account_bas.clone(),
+        settlement_cid: a.settlement_cid.clone(),
+        selective_disclosure_only: a.selective_disclosure_only,
+        recorded_at_s: a.recorded_at_s,
+        entry_blake3: a.entry_blake3.clone(),
+    }
+}
+
+priv fn rm_clone_receipt(r: view RealMoneySettlementReceipt) -> RealMoneySettlementReceipt {
+    RealMoneySettlementReceipt {
+        settlement_cid: r.settlement_cid.clone(),
+        receipt_blake3: r.receipt_blake3.clone(),
+        escrow_id: r.escrow_id.clone(),
+        buyer_did: r.buyer_did.clone(),
+        buyer_legal_cid: r.buyer_legal_cid.clone(),
+        seller_did: r.seller_did.clone(),
+        host_did: r.host_did.clone(),
+        wasm_job_cid: r.wasm_job_cid.clone(),
+        wasm_output_blake3: r.wasm_output_blake3.clone(),
+        fuel_used: r.fuel_used,
+        wall_ms: r.wall_ms,
+        currency: r.currency,
+        gross_minor: r.gross_minor,
+        payment_rail: r.payment_rail,
+        rail_adapter_uri: r.rail_adapter_uri.clone(),
+        idempotency_key: r.idempotency_key.clone(),
+        owner_sig_ref: r.owner_sig_ref.clone(),
+        approve_uri: r.approve_uri.clone(),
+        payouts: rm_clone_payouts(r.payouts.view_of()),
+        payouts_sum_minor: r.payouts_sum_minor,
+        accounting_entry: rm_clone_accounting(r.accounting_entry),
+        settled_at_s: r.settled_at_s,
+    }
+}
+
+priv fn rm_clone_dispute(d: view DisputeRefundAndSlashReceipt) -> DisputeRefundAndSlashReceipt {
+    DisputeRefundAndSlashReceipt {
+        refund_cid: d.refund_cid.clone(),
+        receipt_blake3: d.receipt_blake3.clone(),
+        escrow_id: d.escrow_id.clone(),
+        buyer_did: d.buyer_did.clone(),
+        buyer_legal_cid: d.buyer_legal_cid.clone(),
+        host_did: d.host_did.clone(),
+        currency: d.currency,
+        payment_rail: d.payment_rail,
+        buyer_refund_minor: d.buyer_refund_minor,
+        host_slash_bps: d.host_slash_bps,
+        host_slash_minor: d.host_slash_minor,
+        host_submitted_blake3: d.host_submitted_blake3.clone(),
+        quorum_consensus_blake3: d.quorum_consensus_blake3.clone(),
+        matching_verifiers: d.matching_verifiers,
+        disagreeing_verifiers: d.disagreeing_verifiers,
+        approve_uri: d.approve_uri.clone(),
+        accounting_entry: rm_clone_accounting(d.accounting_entry),
+        resolved_at_s: d.resolved_at_s,
+    }
+}
+
+priv fn rm_is_finalized(ledger: RealMoneyEscrowLedger, escrow_id: str) -> bool {
+    let target = ascii_lower(escrow_id.trim())
+    for i in 0..ledger.finalized_ids.len() {
+        if ledger.finalized_ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rm_find_escrow_idx(ledger: RealMoneyEscrowLedger, escrow_id: str) -> Option<u64> {
+    let target = ascii_lower(escrow_id.trim())
+    for i in 0..ledger.escrows.len() {
+        if ascii_lower(ledger.escrows[i].escrow_id.trim()) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct SettlementDigestInput {
+    escrow_id: str,
+    buyer_did: str,
+    buyer_legal_cid: str,
+    seller_did: str,
+    host_did: str,
+    wasm_job_cid: str,
+    wasm_output_blake3: str,
+    fuel_used: u64,
+    wall_ms: u64,
+    currency: RealMoneyCurrency,
+    gross_minor: i64,
+    payment_rail: PaymentRail,
+    owner_sig_ref: str,
+    settled_at_s: u64,
+}
+
+priv fn rm_build_settlement_canonical_payload(
+    inp: SettlementDigestInput,
+    payouts: [VendorPayoutLine],
+) -> str {
+    let out: str = "ce.real_money.settlement.v1|${inp.escrow_id}|${inp.buyer_did}|${inp.buyer_legal_cid}|${inp.seller_did}|${inp.host_did}|${inp.wasm_job_cid}|${inp.wasm_output_blake3}|${inp.fuel_used}|${inp.wall_ms}|${real_money_currency_code(inp.currency)}|${inp.gross_minor}|${payment_rail_name(inp.payment_rail)}|${inp.owner_sig_ref}|${inp.settled_at_s}"
+    for i in 0..payouts.len() {
+        let p: view VendorPayoutLine = payouts[i]
+        out.push("|split:${p.recipient_did}:${p.role}:${p.bps}:${p.amount_minor}:${p.remainder_minor}")
+    }
+    out
+}
+
+priv fn rm_build_accounting_entry(
+    entry_kind: str,
+    escrow: view MeteredComputeEscrow,
+    settlement_cid: str,
+    debit_bas: str,
+    credit_bas: str,
+    recorded_at_s: u64,
+) -> AccountingLedgerEntry {
+    let cur_code = real_money_currency_code(escrow.currency)
+    let rail_code = payment_rail_name(escrow.payment_rail)
+    let entry_seed = "ce.accounting.entry.v1|$entry_kind|${escrow.escrow_id}|${escrow.buyer_legal_cid}|${escrow.seller_did}|${escrow.host_did}|$rail_code|$cur_code|${escrow.gross_minor}|$debit_bas|$credit_bas|$settlement_cid|$recorded_at_s"
+    let entry_hash = real_money_blake3_hex(entry_seed)
+    AccountingLedgerEntry {
+        ledger_uri: REAL_MONEY_ACCOUNTING_URI,
+        entry_id: "acct-${escrow.escrow_id}-$recorded_at_s",
+        entry_kind: entry_kind.clone(),
+        escrow_id: escrow.escrow_id.clone(),
+        buyer_legal_cid: escrow.buyer_legal_cid.clone(),
+        seller_did: escrow.seller_did.clone(),
+        host_did: escrow.host_did.clone(),
+        payment_rail: escrow.payment_rail,
+        currency: escrow.currency,
+        gross_minor: escrow.gross_minor,
+        debit_account_bas: debit_bas.clone(),
+        credit_account_bas: credit_bas.clone(),
+        settlement_cid: settlement_cid.clone(),
+        selective_disclosure_only: true,
+        recorded_at_s: recorded_at_s,
+        entry_blake3: entry_hash,
+    }
+}
+
+/// Initializes an empty real-money compute & B2B escrow ledger.
+pub fn new_real_money_escrow_ledger() -> RealMoneyEscrowLedger {
+    RealMoneyEscrowLedger {
+        escrows: [],
+        finalized_ids: [],
+        settlements: [],
+        disputes: [],
+    }
+}
+
+/// Opens and funds a metered compute / multi-company B2B real-money escrow.
+/// Validates currencies, rail matching, checked minor units, multi-vendor splits (sum == 10000),
+/// non-self-trade, legal CID, WASM job/output proof format, secret/loopback absence, and unique `escrow_id`.
+pub fn open_metered_compute_escrow(
+    mut ledger: RealMoneyEscrowLedger,
+    req: MeteredComputeEscrowRequest,
+) -> MeteredComputeEscrow fails { RealMoneyEscrowError } {
+    rm_validate_clean_field(req.escrow_id)?
+    rm_validate_did(req.buyer_did)?
+    rm_validate_legal_cid(req.buyer_legal_cid)?
+    rm_validate_did(req.seller_did)?
+    rm_validate_did(req.host_did)?
+    rm_validate_clean_field(req.wasm_job_cid)?
+
+    if req.fuel_used == 0 || req.wall_ms == 0 {
+        fail .InvalidJobProof
+    }
+    if req.gross_minor <= 0 {
+        fail .NonPositiveAmount
+    }
+    if payment_rail_currency(req.payment_rail) != req.currency {
+        fail .PaymentRailCurrencyMismatch
+    }
+
+    let norm_buyer = ascii_lower(req.buyer_did.trim())
+    let norm_seller = ascii_lower(req.seller_did.trim())
+    let norm_host = ascii_lower(req.host_did.trim())
+    if norm_buyer == norm_seller || norm_buyer == norm_host {
+        fail .SelfTradeRejected
+    }
+
+    if rm_is_finalized(ledger, req.escrow_id) || rm_find_escrow_idx(ledger, req.escrow_id).is_some() {
+        fail .DoubleSpendRejected
+    }
+
+    let norm_output = normalize_blake3_digest(req.wasm_output_blake3)?
+    let _validated_splits = compute_b2b_revenue_splits(req.gross_minor, req.currency, req.splits.view_of())?
+
+    let escrow = MeteredComputeEscrow {
+        escrow_id: req.escrow_id.clone(),
+        buyer_did: req.buyer_did.clone(),
+        buyer_legal_cid: req.buyer_legal_cid.clone(),
+        seller_did: req.seller_did.clone(),
+        host_did: req.host_did.clone(),
+        wasm_job_cid: req.wasm_job_cid.clone(),
+        wasm_output_blake3: norm_output,
+        fuel_used: req.fuel_used,
+        wall_ms: req.wall_ms,
+        currency: req.currency,
+        gross_minor: req.gross_minor,
+        payment_rail: req.payment_rail,
+        owner_sig_ref: "",
+        splits: rm_clone_splits(req.splits.view_of()),
+        status: RealMoneyEscrowStatus.Funded,
+        created_at_s: req.created_at_s,
+        updated_at_s: req.created_at_s,
+    }
+    let ret = rm_clone_escrow(escrow)
+    ledger.escrows.push(escrow)
+    ret
+}
+
+/// Settles a metered compute / B2B escrow fail-closed.
+/// Enforces:
+/// 1. Single-settlement replay protection (`DoubleSpendRejected`)
+/// 2. Hardware personal-signature `Pay` passkey lock (`PasskeyRequiredPay { approve_uri: "ce://approve" }`)
+/// 3. Exact `wasm_output_blake3` delivery proof match (`DeliveryProofMismatch`)
+/// 4. Exact checked multi-vendor revenue splits (`sum(payouts) == gross_minor`)
+/// 5. Deterministic BLAKE3 `RealMoneySettlementReceipt` + selective-disclosure `ce://accounting` entry
+pub fn settle_real_money_escrow(
+    mut ledger: RealMoneyEscrowLedger,
+    req: SettleEscrowRequest,
+) -> RealMoneySettlementReceipt fails { RealMoneyEscrowError } {
+    if rm_is_finalized(ledger, req.escrow_id) {
+        fail .DoubleSpendRejected
+    }
+    let .Some(idx) = rm_find_escrow_idx(ledger, req.escrow_id) else {
+        fail .EscrowNotFound
+    }
+    if !(ledger.escrows[idx].status is RealMoneyEscrowStatus.Funded) {
+        fail .DoubleSpendRejected
+    }
+
+    // 1. Hardware Pay passkey lock (blocks empty or bot/agent-spoofed signatures).
+    validate_pay_passkey_sig(req.owner_sig_ref)?
+
+    // 2. Metered WASM execution output BLAKE3 proof match.
+    let norm_verified = normalize_blake3_digest(req.verified_output_blake3)?
+    if norm_verified != ledger.escrows[idx].wasm_output_blake3 {
+        fail .DeliveryProofMismatch
+    }
+
+    // 3. Exact multi-vendor B2B revenue splits.
+    let esc = rm_clone_escrow(ledger.escrows[idx])
+    let payouts = compute_b2b_revenue_splits(esc.gross_minor, esc.currency, esc.splits.view_of())?
+    let sum_check: i64 = 0
+    for i in 0..payouts.len() {
+        sum_check = checked_add_i64(sum_check, payouts[i].amount_minor)?
+    }
+    if sum_check != esc.gross_minor {
+        fail .ArithmeticOverflow
+    }
+
+    // 4. Deterministic BLAKE3 settlement receipt digest & selective-disclosure accounting entry.
+    let payload = rm_build_settlement_canonical_payload(
+        SettlementDigestInput {
+            escrow_id: esc.escrow_id.clone(),
+            buyer_did: esc.buyer_did.clone(),
+            buyer_legal_cid: esc.buyer_legal_cid.clone(),
+            seller_did: esc.seller_did.clone(),
+            host_did: esc.host_did.clone(),
+            wasm_job_cid: esc.wasm_job_cid.clone(),
+            wasm_output_blake3: esc.wasm_output_blake3.clone(),
+            fuel_used: esc.fuel_used,
+            wall_ms: esc.wall_ms,
+            currency: esc.currency,
+            gross_minor: esc.gross_minor,
+            payment_rail: esc.payment_rail,
+            owner_sig_ref: req.owner_sig_ref.clone(),
+            settled_at_s: req.settled_at_s,
+        },
+        payouts.view_of(),
+    )
+    let receipt_hash = real_money_blake3_hex(payload)
+    let settlement_cid = "blake3:$receipt_hash"
+
+    let updated = MeteredComputeEscrow {
+        escrow_id: esc.escrow_id.clone(),
+        buyer_did: esc.buyer_did.clone(),
+        buyer_legal_cid: esc.buyer_legal_cid.clone(),
+        seller_did: esc.seller_did.clone(),
+        host_did: esc.host_did.clone(),
+        wasm_job_cid: esc.wasm_job_cid.clone(),
+        wasm_output_blake3: esc.wasm_output_blake3.clone(),
+        fuel_used: esc.fuel_used,
+        wall_ms: esc.wall_ms,
+        currency: esc.currency,
+        gross_minor: esc.gross_minor,
+        payment_rail: esc.payment_rail,
+        owner_sig_ref: req.owner_sig_ref.clone(),
+        splits: rm_clone_splits(esc.splits.view_of()),
+        status: RealMoneyEscrowStatus.Settled,
+        created_at_s: esc.created_at_s,
+        updated_at_s: req.settled_at_s,
+    }
+    let acct_entry = rm_build_accounting_entry(
+        "B2BComputeSettlement",
+        updated,
+        settlement_cid,
+        "1930",
+        "3011",
+        req.settled_at_s,
+    )
+
+    let receipt = RealMoneySettlementReceipt {
+        settlement_cid: settlement_cid,
+        receipt_blake3: receipt_hash,
+        escrow_id: updated.escrow_id.clone(),
+        buyer_did: updated.buyer_did.clone(),
+        buyer_legal_cid: updated.buyer_legal_cid.clone(),
+        seller_did: updated.seller_did.clone(),
+        host_did: updated.host_did.clone(),
+        wasm_job_cid: updated.wasm_job_cid.clone(),
+        wasm_output_blake3: updated.wasm_output_blake3.clone(),
+        fuel_used: updated.fuel_used,
+        wall_ms: updated.wall_ms,
+        currency: updated.currency,
+        gross_minor: updated.gross_minor,
+        payment_rail: updated.payment_rail,
+        rail_adapter_uri: payment_rail_adapter_uri(updated.payment_rail),
+        idempotency_key: "rm-settle-${updated.escrow_id}",
+        owner_sig_ref: updated.owner_sig_ref.clone(),
+        approve_uri: REAL_MONEY_APPROVE_URI,
+        payouts: payouts,
+        payouts_sum_minor: sum_check,
+        accounting_entry: acct_entry,
+        settled_at_s: req.settled_at_s,
+    }
+
+    ledger.escrows[idx] = updated
+    ledger.finalized_ids.push(ascii_lower(req.escrow_id.trim()))
+    let ret = rm_clone_receipt(receipt)
+    ledger.settlements.push(receipt)
+    ret
+}
+
+/// Independently verifies a `RealMoneySettlementReceipt` by recomputing its deterministic
+/// BLAKE3 digest and checking exact payout conservation (`sum(payouts) == gross_minor`).
+pub fn verify_settlement_receipt_digest(receipt: RealMoneySettlementReceipt) -> bool {
+    if receipt.gross_minor <= 0 || receipt.payouts.is_empty() {
+        return false
+    }
+    if receipt.approve_uri != REAL_MONEY_APPROVE_URI || receipt.accounting_entry.ledger_uri != REAL_MONEY_ACCOUNTING_URI {
+        return false
+    }
+    if !receipt.accounting_entry.selective_disclosure_only {
+        return false
+    }
+    let sum: i64 = 0
+    for i in 0..receipt.payouts.len() {
+        let p: view VendorPayoutLine = receipt.payouts[i]
+        if p.amount_minor < 0 || p.currency != receipt.currency {
+            return false
+        }
+        let next = try checked_add_i64(sum, p.amount_minor)
+        let .Ok(v) = next else { return false }
+        sum = v
+    }
+    if sum != receipt.gross_minor || receipt.payouts_sum_minor != receipt.gross_minor {
+        return false
+    }
+    let payload = rm_build_settlement_canonical_payload(
+        SettlementDigestInput {
+            escrow_id: receipt.escrow_id.clone(),
+            buyer_did: receipt.buyer_did.clone(),
+            buyer_legal_cid: receipt.buyer_legal_cid.clone(),
+            seller_did: receipt.seller_did.clone(),
+            host_did: receipt.host_did.clone(),
+            wasm_job_cid: receipt.wasm_job_cid.clone(),
+            wasm_output_blake3: receipt.wasm_output_blake3.clone(),
+            fuel_used: receipt.fuel_used,
+            wall_ms: receipt.wall_ms,
+            currency: receipt.currency,
+            gross_minor: receipt.gross_minor,
+            payment_rail: receipt.payment_rail,
+            owner_sig_ref: receipt.owner_sig_ref.clone(),
+            settled_at_s: receipt.settled_at_s,
+        },
+        receipt.payouts.view_of(),
+    )
+    let expected_hex = real_money_blake3_hex(payload)
+    receipt.receipt_blake3 == expected_hex && receipt.settlement_cid == "blake3:$expected_hex"
+}
+
+/// Adjudicates a disputed compute job using a 3-verifier Byzantine 2-of-3 quorum.
+/// - Requires 3 distinct independent verifiers (host cannot verify itself).
+/// - Rejects false disputes when >= 2 verifiers confirm the host's `wasm_output_blake3` (`NoByzantineMismatch`).
+/// - On Byzantine mismatch (2-of-3 consensus differs from host, or no 2-of-3 match to host):
+///   refunds full `gross_minor` to buyer, computes checked integer host slash penalty, finalizes `escrow_id`
+///   against replay, and returns a deterministic BLAKE3 `DisputeRefundAndSlashReceipt` + `ce://accounting` entry.
+pub fn resolve_byzantine_compute_dispute(
+    mut ledger: RealMoneyEscrowLedger,
+    req: ByzantineDisputeRequest,
+) -> DisputeRefundAndSlashReceipt fails { RealMoneyEscrowError } {
+    if rm_is_finalized(ledger, req.escrow_id) {
+        fail .DoubleSpendRejected
+    }
+    let .Some(idx) = rm_find_escrow_idx(ledger, req.escrow_id) else {
+        fail .EscrowNotFound
+    }
+    if !(ledger.escrows[idx].status is RealMoneyEscrowStatus.Funded) {
+        fail .DoubleSpendRejected
+    }
+    if req.attestations.len() != REAL_MONEY_BYZANTINE_PANEL {
+        fail .InvalidQuorumPanel
+    }
+    if req.host_slash_bps <= 0 || req.host_slash_bps > REAL_MONEY_BPS_DENOM {
+        fail .InvalidSlashBps
+    }
+
+    let esc = rm_clone_escrow(ledger.escrows[idx])
+    let norm_host = ascii_lower(esc.host_did.trim())
+    let seen_verifiers: Vec<str> = []
+    let norm_digests: Vec<str> = []
+
+    for i in 0..req.attestations.len() {
+        let att: view QuorumAttestation = req.attestations[i]
+        rm_validate_did(att.verifier_did)?
+        if att.fuel_used == 0 || att.wall_ms == 0 {
+            fail .InvalidQuorumPanel
+        }
+        let norm_v = ascii_lower(att.verifier_did.trim())
+        if norm_v == norm_host {
+            fail .InvalidQuorumPanel
+        }
+        for j in 0..seen_verifiers.len() {
+            if seen_verifiers[j] == norm_v {
+                fail .InvalidQuorumPanel
+            }
+        }
+        seen_verifiers.push(norm_v)
+        let d = normalize_blake3_digest(att.output_blake3)?
+        norm_digests.push(d)
+    }
+
+    let matching_host: u64 = 0
+    for i in 0..norm_digests.len() {
+        if norm_digests[i] == esc.wasm_output_blake3 {
+            matching_host += 1
+        }
+    }
+    if matching_host >= REAL_MONEY_BYZANTINE_QUORUM {
+        fail .NoByzantineMismatch
+    }
+
+    // Find 2-of-3 quorum consensus digest if two verifiers agree; otherwise record non-consensus divergence.
+    let consensus = if norm_digests[0] == norm_digests[1] || norm_digests[0] == norm_digests[2] {
+        norm_digests[0].clone()
+    } else if norm_digests[1] == norm_digests[2] {
+        norm_digests[1].clone()
+    } else {
+        "quorum:divergent-3way"
+    }
+
+    let slash_minor = rm_bps_floor_i64(esc.gross_minor, req.host_slash_bps)?
+    let disagreeing = REAL_MONEY_BYZANTINE_PANEL - matching_host
+    let cur_code = real_money_currency_code(esc.currency)
+    let rail_code = payment_rail_name(esc.payment_rail)
+    let refund_seed = "ce.real_money.dispute.v1|${esc.escrow_id}|${esc.buyer_did}|${esc.buyer_legal_cid}|${esc.host_did}|$cur_code|$rail_code|${esc.gross_minor}|${req.host_slash_bps}|$slash_minor|${esc.wasm_output_blake3}|$consensus|$matching_host|$disagreeing|${req.disputed_at_s}"
+    let refund_hash = real_money_blake3_hex(refund_seed)
+    let refund_cid = "blake3:$refund_hash"
+
+    let updated = MeteredComputeEscrow {
+        escrow_id: esc.escrow_id.clone(),
+        buyer_did: esc.buyer_did.clone(),
+        buyer_legal_cid: esc.buyer_legal_cid.clone(),
+        seller_did: esc.seller_did.clone(),
+        host_did: esc.host_did.clone(),
+        wasm_job_cid: esc.wasm_job_cid.clone(),
+        wasm_output_blake3: esc.wasm_output_blake3.clone(),
+        fuel_used: esc.fuel_used,
+        wall_ms: esc.wall_ms,
+        currency: esc.currency,
+        gross_minor: esc.gross_minor,
+        payment_rail: esc.payment_rail,
+        owner_sig_ref: "",
+        splits: rm_clone_splits(esc.splits.view_of()),
+        status: RealMoneyEscrowStatus.DisputedRefunded,
+        created_at_s: esc.created_at_s,
+        updated_at_s: req.disputed_at_s,
+    }
+    let acct_entry = rm_build_accounting_entry(
+        "ByzantineDisputeRefundAndSlash",
+        updated,
+        refund_cid,
+        "2420",
+        "1930",
+        req.disputed_at_s,
+    )
+
+    let receipt = DisputeRefundAndSlashReceipt {
+        refund_cid: refund_cid,
+        receipt_blake3: refund_hash,
+        escrow_id: updated.escrow_id.clone(),
+        buyer_did: updated.buyer_did.clone(),
+        buyer_legal_cid: updated.buyer_legal_cid.clone(),
+        host_did: updated.host_did.clone(),
+        currency: updated.currency,
+        payment_rail: updated.payment_rail,
+        buyer_refund_minor: updated.gross_minor,
+        host_slash_bps: req.host_slash_bps,
+        host_slash_minor: slash_minor,
+        host_submitted_blake3: updated.wasm_output_blake3.clone(),
+        quorum_consensus_blake3: consensus,
+        matching_verifiers: matching_host,
+        disagreeing_verifiers: disagreeing,
+        approve_uri: REAL_MONEY_APPROVE_URI,
+        accounting_entry: acct_entry,
+        resolved_at_s: req.disputed_at_s,
+    }
+
+    ledger.escrows[idx] = updated
+    ledger.finalized_ids.push(ascii_lower(req.escrow_id.trim()))
+    let ret = rm_clone_dispute(receipt)
+    ledger.disputes.push(receipt)
+    ret
+}

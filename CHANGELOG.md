@@ -2,6 +2,22 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added — Airbnb-for-Compute Real-Money Escrow & Multi-Company B2B Settlement Engine (Blood `0.0.26`)
+- **`src/real_money_escrow.blood`**:
+  - **Checked `i64` Minor-Unit Arithmetic**: Zero-float overflow-checked `checked_add_i64`, `checked_sub_i64`, `checked_mul_i64`, `checked_add_real_money`, `checked_sub_real_money`, `checked_mul_real_money`, and ceiling-rounded `quote_metered_compute` across **`USD` (cents), `EUR` (cents), `SEK` (öre), and `KES` (cents)** rejecting negative/zero-price exploits, overflow, and currency mismatches fail-closed.
+  - **Multi-Vendor B2B Revenue Splits**: `compute_b2b_revenue_splits` enforcing `sum(bps) == 10000`, unique valid `did:ce:...` recipients, strictly one primary vendor, and deterministic integer remainder assignment to the primary vendor so `sum(payouts) == gross_minor` holds mathematically for every positive `i64`.
+  - **Metered Compute Proof Binding & 5 Payment Rails**: Links `escrow_id`, `buyer_did`, `buyer_legal_cid`, `seller_did`, `host_did`, `wasm_job_cid`, `wasm_output_blake3`, `fuel_used`, `wall_ms`, `currency`, `gross_minor`, `payment_rail` (`StripeUsd`, `StripeEur`, `SwishSek`, `MpesaKes`, `SepaInvoice`), and `owner_sig_ref` with strict currency-to-rail matching and self-trade/secret/loopback rejection.
+  - **Fail-Closed Security Invariants**:
+    1. Hardware `Pay` passkey lock (`validate_pay_passkey_sig` requiring `passkey:Pay:*`, blocking empty and bot/agent-spoofed refs with `PasskeyRequiredPay { approve_uri: "ce://approve" }`).
+    2. Verified `wasm_output_blake3` delivery proof check (`DeliveryProofMismatch` on empty, all-zero, malformed, or mismatched digest).
+    3. Single-settlement & duplicate-escrow replay protection (`DoubleSpendRejected`).
+    4. Byzantine 2-of-3 compute dispute adjudication (`resolve_byzantine_compute_dispute`) issuing deterministic buyer refund + cheating-host slash receipt (`DisputeRefundAndSlashReceipt`), while protecting honest hosts (`NoByzantineMismatch`) and blocking host self-verification.
+    5. Deterministic BLAKE3 `RealMoneySettlementReceipt` + independent verifier (`verify_settlement_receipt_digest`) + selective-disclosure `ce://accounting` (`AccountingLedgerEntry`, Swedish BAS accounts `1930`/`3011`/`2420`, zero raw PII/IBANs).
+- **`src/real_money_escrow_tests.blood`**: Added 7 comprehensive Pure Blood `0.0.26` VM unit & adversarial tests proving every arithmetic, split-conservation, passkey-lock, delivery-proof, double-spend, rail-mismatch, Byzantine-slash, tamper-detection, and multi-company 5-rail B2B federation invariant.
+- **`package.blood` & `src/lib.blood`**: Bumped canonical version to `0.6.0` (preserving published `v0.5.0` intact).
+
 ## [0.5.0] - 2026-12-30
 
 ### Unified Canonical Trunk (Blood `0.0.26`)
