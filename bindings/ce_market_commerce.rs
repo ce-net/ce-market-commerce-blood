@@ -52,6 +52,14 @@ unsafe extern "C" {
         auto_stage_only: u8,
         requires_external_send: u8,
     ) -> u8;
+    pub fn cmc_verify_submission_json(payload_ptr: *const u8, payload_len: usize) -> u32;
+    pub fn cmc_validate_public_submit_url(url_ptr: *const u8, url_len: usize) -> u8;
+    pub fn cmc_promote_staged_submission(
+        state: u8,
+        owner_sig_ref_ptr: *const u8,
+        owner_sig_ref_len: usize,
+    ) -> u8;
+    pub fn cmc_submission_readiness_score(flags: u32) -> u32;
 
     pub fn blood_last_trap_code() -> i32;
 }
@@ -197,6 +205,34 @@ pub fn rfq_bid_admissible(
             if requires_external_send { 1 } else { 0 },
         ) != 0
     }
+}
+
+/// Verifies a JSON-encoded `SubmissionDraft` (`0` = valid `VerifiedStaged`, nonzero = fail-closed code).
+#[inline]
+pub fn verify_submission_json(payload: &str) -> u32 {
+    let (ptr, len) = slice_ptr(payload.as_bytes());
+    unsafe { cmc_verify_submission_json(ptr, len) }
+}
+
+/// Returns `true` iff `url` is a canonical public `https://` non-IP non-RFC2606 URL or valid `ce://` URI.
+#[inline]
+pub fn validate_public_submit_url(url: &str) -> bool {
+    let (ptr, len) = slice_ptr(url.as_bytes());
+    unsafe { cmc_validate_public_submit_url(ptr, len) != 0 }
+}
+
+/// Returns `true` iff `state == 1` (`VerifiedStaged`) and `owner_sig_ref` is a valid `CatalogPublish` passkey ref.
+#[inline]
+pub fn promote_staged_submission(state: u8, owner_sig_ref: &str) -> bool {
+    let (ptr, len) = slice_ptr(owner_sig_ref.as_bytes());
+    unsafe { cmc_promote_staged_submission(state, ptr, len) != 0 }
+}
+
+/// Computes deterministic integer `0..=100` submission readiness score; returns `None` on unknown flag bits.
+#[inline]
+pub fn submission_readiness_score(flags: u32) -> Option<u32> {
+    let score = unsafe { cmc_submission_readiness_score(flags) };
+    if score == u32::MAX { None } else { Some(score) }
 }
 
 /// Return the last Blood runtime trap code on the current thread (`0` = no trap).

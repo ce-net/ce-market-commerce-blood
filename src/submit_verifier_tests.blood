@@ -1,0 +1,690 @@
+namespace ce_market_commerce
+
+// === `/submit/` Read-Only Auto-Verifier (Spec v1.1) Unit & Adversarial VM Test Suite ===
+
+priv fn sv_empty_index() -> SubmitCatalogIndex {
+    SubmitCatalogIndex {
+        existing_urls: [],
+        existing_slugs: [],
+        existing_cids: [],
+    }
+}
+
+priv fn sv_valid_catalog_sig() -> str {
+    "passkey:CatalogPublish:leif-yubikey-hw-9876543210abcdef"
+}
+
+priv fn sv_valid_pay_sig() -> str {
+    "passkey:Pay:leif-touchid-hw-1122334455667788"
+}
+
+priv fn sv_valid_ext_sig() -> str {
+    "passkey:ExternalSend:leif-yubikey-hw-fedcba0987654321"
+}
+
+priv fn sv_base_plumbdraft() -> SubmissionDraft {
+    SubmissionDraft {
+        submission_id: "sub-req-plumbdraft-001",
+        slug: "plumbdraft-cad",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Software,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "PlumbDraft CAD Drafting Suite",
+        summary: "Deterministic mechanical and plumbing CAD drafting suite built for engineers with clean DXF and STEP exports.",
+        source_url: "https://plumbdraft.com",
+        repo_ref: "https://github.com/plumbdraft/plumbdraft-cli",
+        creator_name: "PlumbDraft Labs",
+        account_kind: AccountKind.Organization,
+        contact_channel: "alex@plumbdraft.com",
+        currency: Currency.Usd,
+        price_minor: 4900,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["cad", "drafting", "engineering"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-plumbdraft-v1",
+        submitted_at_s: 1798624000,
+    }
+}
+
+test "submit_verifier v1.1 dry-run fixtures pass across all real inbound lead archetypes" {
+    let idx = sv_empty_index()
+
+    // 1. PlumbDraft (Software/SaaS, VerifiedDomainMatch, score = 100)
+    let pd = sv_base_plumbdraft()
+    let v_pd = verify_submission(pd, idx)?
+    assert v_pd.ok
+    assert v_pd.state == SubmitState.VerifiedStaged
+    assert v_pd.readiness_score == 100
+    assert v_pd.speaker_provenance == SpeakerProvenance.VerifiedDomainMatch
+    assert v_pd.provenance_warning == .None
+    assert !v_pd.low_signal
+    assert v_pd.notify_operator
+    assert v_pd.duplicate_status == DuplicateStatus.Unique
+    assert v_pd.blake3_hex.len() == 64
+    assert v_pd.blake3_cid == "blake3:${v_pd.blake3_hex}"
+    assert v_pd.receipt_id == "sub_${v_pd.blake3_hex[0..12]}"
+
+    // 2. GroupIntent (AISystem, RoleInboxSameDomain)
+    let gi = SubmissionDraft {
+        submission_id: "sub-req-groupintent-001",
+        slug: "groupintent-ai",
+        channel: SubmitChannel.McpTool,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.AISystem,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "GroupIntent Multi-Team Coordinator",
+        summary: "Intent routing and SLA-backed coordination workflows for engineering organizations and agent fleets.",
+        source_url: "https://groupintent.com/product",
+        repo_ref: "",
+        creator_name: "GroupIntent",
+        account_kind: AccountKind.Organization,
+        contact_channel: "hello@groupintent.com",
+        currency: Currency.Usd,
+        price_minor: 9900,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["ai", "coordination"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-groupintent-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_gi = verify_submission(gi, idx)?
+    assert v_gi.state == SubmitState.VerifiedStaged
+    assert v_gi.speaker_provenance == SpeakerProvenance.RoleInboxSameDomain
+    assert v_gi.provenance_warning == .None
+    assert v_gi.readiness_score == 85
+
+    // 3. BladeCP (Capability via @pub16 DID-suffixed ce:// URI + ce://git repo + 64-hex digest)
+    let blade = SubmissionDraft {
+        submission_id: "sub-req-bladecp-001",
+        slug: "bladecp-panel",
+        channel: SubmitChannel.CeScaleDirect,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Software,
+        fulfillment_mode: FulfillmentMode.InstantCapability,
+        title: "BladeCP Server Control Panel",
+        summary: "Lightweight open-source control panel for Linux clusters with signed release digests and zero telemetry.",
+        source_url: "ce://bladecp@a1b2c3d4e5f60708",
+        repo_ref: "ce://git/bladecp/panel",
+        creator_name: "BladeCP Maintainers",
+        account_kind: AccountKind.Organization,
+        contact_channel: "did:ce:a1b2c3d4e5f60708",
+        currency: Currency.Eur,
+        price_minor: 0,
+        enable_paid_escrow: false,
+        live_probe_ok: false,
+        tags: ["infra", "control-panel", "open-source"],
+        claimed_digest_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-bladecp-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_blade = verify_submission(blade, idx)?
+    assert v_blade.state == SubmitState.VerifiedStaged
+    assert v_blade.speaker_provenance == SpeakerProvenance.VerifiedDomainMatch
+    assert v_blade.readiness_score == 100
+
+    // 4. Switchfrog (Gmail sender -> FreeMailUnverified warning surfaced on ce://approve)
+    let sf = SubmissionDraft {
+        submission_id: "sub-req-switchfrog-001",
+        slug: "switchfrog-hub",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Software,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "Switchfrog Environment Switcher",
+        summary: "Fast developer workspace and feature-flag switching tool with clean team presets and instant rollback.",
+        source_url: "https://switchfrog.com",
+        repo_ref: "github.com/switchfrog/cli",
+        creator_name: "Switchfrog Team",
+        account_kind: AccountKind.Human,
+        contact_channel: "switchfrog.founder@gmail.com",
+        currency: Currency.Usd,
+        price_minor: 1900,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["devtools", "flags"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-switchfrog-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_sf = verify_submission(sf, idx)?
+    assert v_sf.state == SubmitState.VerifiedStaged
+    assert v_sf.speaker_provenance == SpeakerProvenance.FreeMailUnverified
+    assert v_sf.provenance_warning.is_some()
+    assert v_sf.readiness_score == 90
+
+    // 5. Useful Goods Co (Software, free price_minor=0, subdomain tools.usefulgoodsco.com)
+    let ugc = SubmissionDraft {
+        submission_id: "sub-req-usefulgoods-001",
+        slug: "useful-goods-tools",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Software,
+        fulfillment_mode: FulfillmentMode.InstantCapability,
+        title: "Useful Goods Co Web Utilities",
+        summary: "Collection of free browser-native productivity and formatting utilities with zero sign-up friction.",
+        source_url: "https://tools.usefulgoodsco.com/",
+        repo_ref: "",
+        creator_name: "Useful Goods Co",
+        account_kind: AccountKind.Organization,
+        contact_channel: "maker@usefulgoodsco.com",
+        currency: Currency.Usd,
+        price_minor: 0,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["free-tools", "utilities"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-ugc-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_ugc = verify_submission(ugc, idx)?
+    assert v_ugc.state == SubmitState.VerifiedStaged
+    assert v_ugc.speaker_provenance == SpeakerProvenance.VerifiedDomainMatch
+    assert v_ugc.normalized_url == "https://tools.usefulgoodsco.com"
+
+    // 6. live.se Stockholm Bambu A1 3D Print + INTEC Busan CNC (Factory/PhysicalGood)
+    let live_se = SubmissionDraft {
+        submission_id: "sub-req-livese-bambu-001",
+        slug: "livese-stockholm-bambu-a1",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Factory,
+        fulfillment_mode: FulfillmentMode.MilestoneFactory,
+        title: "Stockholm Bambu A1 Rapid 3D Print Service",
+        summary: "On-demand PLA, PETG, and TPU rapid prototyping in Stockholm on calibrated Bambu A1 printers with EU DDP shipping.",
+        source_url: "https://live.se/bambu-a1",
+        repo_ref: "",
+        creator_name: "Live SE Fabrication",
+        account_kind: AccountKind.Factory,
+        contact_channel: "erik@live.se",
+        currency: Currency.Eur,
+        price_minor: 2500,
+        enable_paid_escrow: true,
+        live_probe_ok: true,
+        tags: ["3d-printing", "stockholm", "bambu-a1"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-livese-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_lse = verify_submission(live_se, idx)?
+    assert v_lse.state == SubmitState.VerifiedStaged
+    assert v_lse.speaker_provenance == SpeakerProvenance.VerifiedDomainMatch
+
+    let intec = SubmissionDraft {
+        submission_id: "sub-req-intec-busan-001",
+        slug: "intec-busan-cnc",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.PhysicalGood,
+        fulfillment_mode: FulfillmentMode.TrackedShipment,
+        title: "INTEC Busan 5-Axis CNC Machining",
+        summary: "Precision 5-axis aluminum and stainless steel CNC machining in Busan, ASIA region shipping worldwide with ISO QC.",
+        source_url: "https://intecbusan.kr/cnc",
+        repo_ref: "",
+        creator_name: "INTEC Busan",
+        account_kind: AccountKind.Factory,
+        contact_channel: "rfq@intecbusan.kr",
+        currency: Currency.Usd,
+        price_minor: 0,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["cnc", "busan", "machining"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-intec-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_intec = verify_submission(intec, idx)?
+    assert v_intec.state == SubmitState.VerifiedStaged
+    assert v_intec.speaker_provenance == SpeakerProvenance.RoleInboxSameDomain
+
+    // 7. `/deals/` perks (Metric, AnyPose.art, Onbiom) with perk_expiry_utc & card_required
+    let metric = SubmissionDraft {
+        submission_id: "sub-req-deal-metric-001",
+        slug: "deal-metric-analytics",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Software,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "Metric Founder Analytics Perk",
+        summary: "Six months free startup analytics workspace for CE Market founders with zero lock-in and full CSV export.",
+        source_url: "https://metric.app/deals",
+        repo_ref: "",
+        creator_name: "Metric Inc",
+        account_kind: AccountKind.Organization,
+        contact_channel: "founders@metric.app",
+        currency: Currency.Usd,
+        price_minor: 0,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["deals", "analytics", "saas"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .Some("2027-06-30T23:59:59Z"),
+        card_required: .Some(false),
+        idempotency_key: "idem-metric-deal",
+        submitted_at_s: 1798624000,
+    }
+    let v_metric = verify_submission(metric, idx)?
+    assert v_metric.state == SubmitState.VerifiedStaged
+    assert v_metric.perk_expiry_utc == .Some("2027-06-30T23:59:59Z")
+    assert v_metric.card_required == .Some(false)
+
+    // 8. CIDE / Pangolinfo -> CompanyOnlyUnknown provenance warning surfaced cleanly
+    let cide = SubmissionDraft {
+        submission_id: "sub-req-cide-001",
+        slug: "cide-partner-perk",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Service,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "CIDE Founder Compliance Pack",
+        summary: "Cross-border founder compliance advisory package submitted via partner note pending domain confirmation.",
+        source_url: "https://cide-global.org/offer",
+        repo_ref: "",
+        creator_name: "CIDE Advisory",
+        account_kind: AccountKind.Organization,
+        contact_channel: "CIDE inbound note",
+        currency: Currency.Eur,
+        price_minor: 15000,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["deals", "compliance"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .Some("2027-03-31"),
+        card_required: .Some(true),
+        idempotency_key: "idem-cide-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_cide = verify_submission(cide, idx)?
+    assert v_cide.state == SubmitState.VerifiedStaged
+    assert v_cide.speaker_provenance == SpeakerProvenance.CompanyOnlyUnknown
+    assert v_cide.provenance_warning.is_some()
+    assert v_cide.card_required == .Some(true)
+}
+
+test "submit_verifier fails closed on 10-family secrets, PII, loopback, SSRF, and local paths" {
+    let idx = sv_empty_index()
+
+    // False-positive safety: normal words & dates must NOT trigger secret scanner
+    assert !contains_submit_secret_or_local_leak("task-123 shipping across ASIA on 2026-12-30")
+
+    // 10 secret/PII families fail closed (synthesized dynamically so git history holds 0 literal secret patterns)
+    let p_openai = "sk-"
+    let p_stripe = "sk_live_"
+    let p_ghp = "ghp_"
+    let p_ghpat = "github_pat_"
+    let p_aws = "AKIA"
+    let p_sts = "ASIA"
+    let p_gcp = "AIza"
+    let p_slack = "xoxb-"
+    let p_pem = "-----BEGIN "
+    let p_jwt = "eyJhbGciOi"
+    let p_pg = "postgres://"
+    let secret_payloads: [str; 12] = [
+        "Uses ${p_openai}proj-abc1234567890 key in summary text",
+        "Stripe live key ${p_stripe}51AbCdEfGhIjKlMnOpQrStUv",
+        "GitHub token ${p_ghp}0123456789abcdef0123456789abcdef",
+        "Fine-grained ${p_ghpat}11ABCDEFG0123456789",
+        "AWS key ${p_aws}IOSFODNN7EXAMPLE leaked here",
+        "AWS STS ${p_sts}IOSFODNN7EXAMPLE leaked here",
+        "Google API key ${p_gcp}SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe",
+        "Slack bot token ${p_slack}1234567890-abcdef",
+        "${p_pem}PRIVATE KEY----- MIIEvgIBADAN",
+        "Bearer ${p_jwt}JIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
+        "Database ${p_pg}admin:pass@db.prod:5432/app",
+        "Owner SSN 123-45-6789 included in contact note",
+    ]
+    for i in 0..secret_payloads.len() {
+        let d = sv_base_plumbdraft()
+        d.summary = secret_payloads[i].clone()
+        assert (try verify_submission(d, idx)) == .Err(SubmitError.SecretOrLoopbackDetected)
+    }
+
+    // Local filesystem paths & loopback/SSRF URLs fail closed
+    let local_leaks: [str; 10] = [
+        "https://127.0.0.1/api",
+        "https://localhost/admin",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.5/internal",
+        "https://192.168.1.42/panel",
+        "https://172.16.4.1/panel",
+        "https://[::1]/api",
+        "https://0.0.0.0/api",
+        "file:///Users/alice/secret.html",
+        "http://127.0.0.1:7780/ce/market",
+    ]
+    for i in 0..local_leaks.len() {
+        let d = sv_base_plumbdraft()
+        d.source_url = local_leaks[i].clone()
+        assert (try verify_submission(d, idx)) == .Err(SubmitError.SecretOrLoopbackDetected)
+    }
+
+    // Personal home directory paths in summary/tags fail closed
+    let d_users = sv_base_plumbdraft()
+    d_users.summary = "Built locally at /Users/founder/dev/app with full source included."
+    assert (try verify_submission(d_users, idx)) == .Err(SubmitError.SecretOrLoopbackDetected)
+
+    let d_home = sv_base_plumbdraft()
+    d_home.summary = "Exported directly from /home/worker/builds/release.tar.gz for testing."
+    assert (try verify_submission(d_home, idx)) == .Err(SubmitError.SecretOrLoopbackDetected)
+}
+
+test "submit_verifier hard-rejects RFC 2606 domains, invalid URLs, CE-SCOPE-20 violations, spoofing, and expired perks" {
+    let idx = sv_empty_index()
+
+    // RFC 2606 reserved test/example domains hard-rejected
+    let rfc_urls: [str; 9] = [
+        "https://example.com",
+        "https://app.example.com/product",
+        "https://example.net/tool",
+        "https://example.org/docs",
+        "https://demo.example/app",
+        "https://foo.test/service",
+        "https://bar.invalid/api",
+        "https://portal.localhost/app",
+        "ce://example.com",
+    ]
+    for i in 0..rfc_urls.len() {
+        let d = sv_base_plumbdraft()
+        d.source_url = rfc_urls[i].clone()
+        assert (try verify_submission(d, idx)) == .Err(SubmitError.ReservedRfc2606Domain)
+    }
+
+    // Non-HTTPS, raw public IPv4, embedded userinfo, non-443 port, path traversal fail closed
+    let bad_urls: [str; 6] = [
+        "http://plumbdraft.com",
+        "https://8.8.8.8/dns",
+        "https://user:pass@plumbdraft.com/app",
+        "https://plumbdraft.com:8443/app",
+        "https://plumbdraft.com/docs/../admin",
+        "ftp://plumbdraft.com/file.zip",
+    ]
+    for i in 0..bad_urls.len() {
+        let d = sv_base_plumbdraft()
+        d.source_url = bad_urls[i].clone()
+        assert (try verify_submission(d, idx)) == .Err(SubmitError.InvalidUri)
+    }
+
+    // CE-SCOPE-20 scope isolation checks
+    let d_empty_org = sv_base_plumbdraft()
+    d_empty_org.visibility = CeScope.OrgInternal
+    d_empty_org.org_id = ""
+    d_empty_org.has_org_cap_grant = true
+    assert (try verify_submission(d_empty_org, idx)) == .Err(SubmitError.EmptyOrgId)
+
+    let d_no_grant = sv_base_plumbdraft()
+    d_no_grant.visibility = CeScope.OrgInternal
+    d_no_grant.org_id = "org-plumbdraft"
+    d_no_grant.has_org_cap_grant = false
+    assert (try verify_submission(d_no_grant, idx)) == .Err(SubmitError.ScopeEscalation)
+
+    let d_org_valid = sv_base_plumbdraft()
+    d_org_valid.visibility = CeScope.OrgInternal
+    d_org_valid.org_id = "org-plumbdraft"
+    d_org_valid.has_org_cap_grant = true
+    let v_org = verify_submission(d_org_valid, idx)?
+    assert v_org.state == SubmitState.VerifiedStaged
+
+    let d_pub_org = sv_base_plumbdraft()
+    d_pub_org.visibility = CeScope.Public
+    d_pub_org.org_id = "should-be-empty"
+    assert (try verify_submission(d_pub_org, idx)) == .Err(SubmitError.ScopeEscalation)
+
+    let d_priv_web = sv_base_plumbdraft()
+    d_priv_web.visibility = CeScope.OwnerPrivate
+    d_priv_web.channel = SubmitChannel.WebForm
+    assert (try verify_submission(d_priv_web, idx)) == .Err(SubmitError.ScopeEscalation)
+
+    // Spoofed system handles rejected
+    let d_spoof_ceo = sv_base_plumbdraft()
+    d_spoof_ceo.creator_name = "CEO"
+    assert (try verify_submission(d_spoof_ceo, idx)) == .Err(SubmitError.SpoofedHandle)
+
+    let d_spoof_admin = sv_base_plumbdraft()
+    d_spoof_admin.creator_name = "admin"
+    assert (try verify_submission(d_spoof_admin, idx)) == .Err(SubmitError.SpoofedHandle)
+
+    // Incompatible vertical + fulfillment mode rejected
+    let d_bad_ful = sv_base_plumbdraft()
+    d_bad_ful.vertical = MarketVertical.Software
+    d_bad_ful.fulfillment_mode = FulfillmentMode.TrackedShipment
+    assert (try verify_submission(d_bad_ful, idx)) == .Err(SubmitError.IncompatibleFulfillment)
+
+    // HTML/XSS in summary rejected
+    let d_xss = sv_base_plumbdraft()
+    d_xss.summary = "Fast drafting app <script>alert(1)</script> for engineers everywhere."
+    assert (try verify_submission(d_xss, idx)) == .Err(SubmitError.InvalidField)
+
+    // Malformed & expired `/deals/` perk_expiry_utc rejected fail-closed
+    let d_bad_exp = sv_base_plumbdraft()
+    d_bad_exp.perk_expiry_utc = .Some("2027-02-30")
+    assert (try verify_submission(d_bad_exp, idx)) == .Err(SubmitError.InvalidPerkExpiry)
+
+    let d_expired = sv_base_plumbdraft()
+    d_expired.perk_expiry_utc = .Some("2026-12-29T00:00:00Z")
+    d_expired.submitted_at_s = 1798624000
+    assert (try verify_submission(d_expired, idx)) == .Err(SubmitError.ExpiredPerk)
+}
+
+test "submit_verifier duplicate URL/slug/CID collision guard and LowSignal spam isolation" {
+    let pd = sv_base_plumbdraft()
+    let v_first = verify_submission(pd, sv_empty_index())?
+
+    // URL normalization collapses WWW, case, :443, trailing slash, UTM tracking params, and #fragment
+    assert normalize_submit_url("https://WWW.PlumbDraft.com:443/?utm_source=x&ref=hn#top") == "https://plumbdraft.com"
+    assert normalize_submit_url("https://plumbdraft.com/docs/?plan=pro&utm_medium=email") == "https://plumbdraft.com/docs?plan=pro"
+
+    // 1. Duplicate normalized URL detected & blocked on stage_submission
+    let pd_utm = sv_base_plumbdraft()
+    pd_utm.slug = "plumbdraft-cad-v2"
+    pd_utm.source_url = "https://www.PlumbDraft.com:443/?utm_campaign=launch#pricing"
+    let idx_url = SubmitCatalogIndex {
+        existing_urls: ["https://plumbdraft.com/"],
+        existing_slugs: [],
+        existing_cids: [],
+    }
+    let v_dup_url = verify_submission(pd_utm, idx_url)?
+    assert v_dup_url.duplicate_status == DuplicateStatus.DuplicateUrl
+    assert v_dup_url.duplicate_action == DuplicateAction.MergeOrUpdate
+    assert (try stage_submission(pd_utm, idx_url, 1798624010)) == .Err(SubmitError.DuplicateUrlCollision)
+
+    // 2. Duplicate slug collision blocked fail-closed
+    let idx_slug = SubmitCatalogIndex {
+        existing_urls: [],
+        existing_slugs: ["plumbdraft-cad"],
+        existing_cids: [],
+    }
+    let v_dup_slug = verify_submission(pd, idx_slug)?
+    assert v_dup_slug.duplicate_status == DuplicateStatus.DuplicateSlug
+    assert v_dup_slug.duplicate_action == DuplicateAction.RejectCollision
+    assert (try stage_submission(pd, idx_slug, 1798624010)) == .Err(SubmitError.DuplicateSlugCollision)
+
+    // 3. Duplicate CID collision blocked fail-closed
+    let idx_cid = SubmitCatalogIndex {
+        existing_urls: [],
+        existing_slugs: [],
+        existing_cids: [v_first.blake3_cid.clone()],
+    }
+    let v_dup_cid = verify_submission(pd, idx_cid)?
+    assert v_dup_cid.duplicate_status == DuplicateStatus.DuplicateCid
+    assert (try stage_submission(pd, idx_cid, 1798624010)) == .Err(SubmitError.DuplicateCidCollision)
+
+    // 4. LowSignal directory-broker spam (`submi.io`) capped < 40 & muted from operator alerts
+    let spam = SubmissionDraft {
+        submission_id: "sub-req-spam-001",
+        slug: "submi-directory-blast",
+        channel: SubmitChannel.WebForm,
+        visibility: CeScope.Public,
+        org_id: "",
+        has_org_cap_grant: false,
+        vertical: MarketVertical.Service,
+        fulfillment_mode: FulfillmentMode.Subscription,
+        title: "Submi SEO Directory Blast",
+        summary: "We submit your startup to 100 directories with guaranteed backlinks for instant SEO ranking.",
+        source_url: "https://submi.io/launch",
+        repo_ref: "",
+        creator_name: "Submi Growth",
+        account_kind: AccountKind.Organization,
+        contact_channel: "hello@submi.io",
+        currency: Currency.Usd,
+        price_minor: 9900,
+        enable_paid_escrow: false,
+        live_probe_ok: true,
+        tags: ["seo", "directories"],
+        claimed_digest_hex: "",
+        perk_expiry_utc: .None,
+        card_required: .None,
+        idempotency_key: "idem-spam-v1",
+        submitted_at_s: 1798624000,
+    }
+    let v_spam = verify_submission(spam, sv_empty_index())?
+    assert v_spam.low_signal
+    assert v_spam.readiness_score < 40
+    assert !v_spam.notify_operator
+    assert v_spam.state == SubmitState.NeedsInfo
+}
+
+test "submit_verifier passkey locks, decoupled CatalogPublish under A7 email stop, and ExternalSend gate" {
+    let idx = sv_empty_index()
+    let pd = sv_base_plumbdraft()
+
+    // Staging produces fail-closed ApprovalQueueEnvelope (NEVER auto-approved, 0 emails)
+    let env = stage_submission(pd, idx, 1798624100)?
+    assert verify_staged_envelope(env)
+    assert env.state == SubmitState.VerifiedStaged
+    assert !env.auto_approved
+    assert !env.external_send_triggered
+    assert env.approve_uri == "ce://approve"
+    assert env.required_catalog_lock == PasskeyLockKind.CatalogPublish
+    assert env.welcome_email_lock == PasskeyLockKind.ExternalSend
+
+    // Sanitized public queue status omits private contact_channel
+    let status = sanitize_queue_status(env)
+    let status_json = std.json.encode(status)
+    assert !status_json.contains("alex@plumbdraft.com")
+    assert status.blake3_cid == env.blake3_cid
+
+    // Unauthorized auto-publish / bot-spoofed / wrong-prefix passkeys FAIL CLOSED
+    assert (try promote_staged_submission(env, "", .None, true, 1798624200))
+        == .Err(SubmitError.PasskeyRequired { lock: PasskeyLockKind.CatalogPublish, approve_uri: "ce://approve" })
+    assert (try promote_staged_submission(env, "passkey:CatalogPublish:bot-auto-approve-0001", .None, true, 1798624200))
+        == .Err(SubmitError.PasskeyRequired { lock: PasskeyLockKind.CatalogPublish, approve_uri: "ce://approve" })
+    assert (try promote_staged_submission(env, sv_valid_ext_sig(), .None, true, 1798624200))
+        == .Err(SubmitError.PasskeyRequired { lock: PasskeyLockKind.CatalogPublish, approve_uri: "ce://approve" })
+
+    // Decoupled CatalogPublish SUCCEEDS even while global email stop A7 is ACTIVE, emitting 0 emails!
+    let promo = promote_staged_submission(env, sv_valid_catalog_sig(), .None, true, 1798624200)?
+    assert promo.state == SubmitState.ApprovedPromoted
+    assert promo.catalog_published
+    assert promo.emails_sent == 0
+    assert !promo.external_send_triggered
+    assert promo.email_stop_a7_respected
+    assert promo.promotion_blake3.len() == 64
+
+    // Separate welcome email is HARD-BLOCKED while global email stop A7 is ACTIVE
+    assert (try authorize_submit_welcome_email(promo, sv_valid_ext_sig(), true, 95, 1798624300))
+        == .Err(SubmitError.GlobalEmailStopA7Active)
+
+    // When A7 is lifted, ExternalSend still requires valid passkey AND humanize_score >= 90%
+    assert (try authorize_submit_welcome_email(promo, "", false, 95, 1798624300))
+        == .Err(SubmitError.PasskeyRequired { lock: PasskeyLockKind.ExternalSend, approve_uri: "ce://approve" })
+    assert (try authorize_submit_welcome_email(promo, sv_valid_ext_sig(), false, 84, 1798624300))
+        == .Err(SubmitError.HumanizeThresholdNotMet)
+
+    let mail_rcpt = authorize_submit_welcome_email(promo, sv_valid_ext_sig(), false, 94, 1798624300)?
+    assert mail_rcpt.humanize_score_pct == 94
+    assert mail_rcpt.email_dispatched_cid.starts_with("blake3:")
+
+    // Paid escrow listing additionally requires Pay passkey lock on promote
+    let paid = sv_base_plumbdraft()
+    paid.enable_paid_escrow = true
+    let paid_env = stage_submission(paid, idx, 1798624400)?
+    assert paid_env.requires_pay_lock
+    assert (try promote_staged_submission(paid_env, sv_valid_catalog_sig(), .None, true, 1798624500))
+        == .Err(SubmitError.PasskeyRequired { lock: PasskeyLockKind.Pay, approve_uri: "ce://approve" })
+    let paid_promo = promote_staged_submission(paid_env, sv_valid_catalog_sig(), .Some(sv_valid_pay_sig()), true, 1798624500)?
+    assert paid_promo.catalog_published
+    assert paid_promo.emails_sent == 0
+
+    // Deny produces deterministic Rejected tombstone with 0 emails and rejects secrets in reason
+    let leak_prefix = "sk-"
+    assert (try deny_staged_submission(env, "leaked ${leak_prefix}proj-secret1234", 1798624600))
+        == .Err(SubmitError.SecretOrLoopbackDetected)
+    let denied = deny_staged_submission(env, "Domain verification pending", 1798624600)?
+    assert denied.state == SubmitState.Rejected
+    assert !denied.external_send_triggered
+    assert !denied.notify_operator
+}
+
+test "submit_verifier C-ABI FFI exports enforce URL, JSON, readiness score, and passkey gating" {
+    // cmc_validate_public_submit_url
+    assert cmc_validate_public_submit_url(std.bytes.of_str("https://plumbdraft.com")) == 1u8
+    assert cmc_validate_public_submit_url(std.bytes.of_str("ce://bladecp@a1b2c3d4e5f60708")) == 1u8
+    assert cmc_validate_public_submit_url(std.bytes.of_str("https://example.com")) == 0u8
+    assert cmc_validate_public_submit_url(std.bytes.of_str("https://foo.test")) == 0u8
+    assert cmc_validate_public_submit_url(std.bytes.of_str("https://127.0.0.1/api")) == 0u8
+    assert cmc_validate_public_submit_url(std.bytes.of_str("http://plumbdraft.com")) == 0u8
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    assert cmc_validate_public_submit_url(bad_utf8) == 0u8
+
+    // cmc_submission_readiness_score
+    assert cmc_submission_readiness_score(0) == 0
+    assert cmc_submission_readiness_score(SCORE_FLAG_SCHEMA_AND_URL) == 40
+    assert cmc_submission_readiness_score(SCORE_FLAG_ALL_MASK) == 100
+    assert cmc_submission_readiness_score(32) == std.u32.MAX
+
+    // cmc_promote_staged_submission
+    assert cmc_promote_staged_submission(SUBMIT_STATE_VERIFIED_STAGED, std.bytes.of_str(sv_valid_catalog_sig())) == 1u8
+    assert cmc_promote_staged_submission(SUBMIT_STATE_SUBMITTED, std.bytes.of_str(sv_valid_catalog_sig())) == 0u8
+    assert cmc_promote_staged_submission(SUBMIT_STATE_VERIFIED_STAGED, std.bytes.of_str("")) == 0u8
+    assert cmc_promote_staged_submission(SUBMIT_STATE_VERIFIED_STAGED, std.bytes.of_str("passkey:CatalogPublish:agent-auto-00000000")) == 0u8
+    assert cmc_promote_staged_submission(SUBMIT_STATE_VERIFIED_STAGED, bad_utf8) == 0u8
+
+    // cmc_verify_submission_json
+    let good_json = std.json.encode(sv_base_plumbdraft())
+    assert cmc_verify_submission_json(std.bytes.of_str(good_json)) == 0
+    assert cmc_verify_submission_json(std.bytes.of_str("{not-json")) == 101
+    assert cmc_verify_submission_json(bad_utf8) == 100
+
+    let bad_rfc = sv_base_plumbdraft()
+    bad_rfc.source_url = "https://example.org/demo"
+    assert cmc_verify_submission_json(std.bytes.of_str(std.json.encode(bad_rfc))) == 7
+
+    let bad_secret = sv_base_plumbdraft()
+    let gh_tok_prefix = "ghp_"
+    bad_secret.summary = "Contains leaked ${gh_tok_prefix}0123456789abcdef0123456789abcdef token."
+    assert cmc_verify_submission_json(std.bytes.of_str(std.json.encode(bad_secret))) == 2
+}

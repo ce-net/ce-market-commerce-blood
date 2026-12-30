@@ -1,0 +1,1807 @@
+namespace ce_market_commerce
+
+// CE Market `/submit/` Read-Only Auto-Verifier & Passkey-Gated Staging Queue Core (Spec v1.1).
+// Pure Blood 0.0.26 (`caps: []`, zero host I/O, zero floating-point math, deterministic BLAKE3 receipts).
+//
+// Enforces all v1.1 safety invariants & `foreman-business-live` inbound-lead fixes:
+// 1. Strictly read-only verification + isolated staging queue (NEVER auto-approves or auto-publishes).
+// 2. Fail-closed 10-family secret/PII detection + loopback/SSRF/local-path rejection (`/Users/`, `/home/`, `127.0.0.1`, `localhost`, `169.254.*`).
+// 3. RFC 2606 reserved test/example domain hard rejection (`example.com`, `example.net`, `example.org`, `*.example`, `*.test`, `*.invalid`, `*.localhost`).
+// 4. `SpeakerProvenance` classification (`VerifiedDomainMatch`, `RoleInboxSameDomain`, `FreeMailUnverified`, `CompanyOnlyUnknown`) surfaced on `ce://approve`.
+// 5. `/deals/` founder-perk metadata (`perk_expiry_utc`, `card_required`) + `price_minor == 0` free-tool/RFQ support.
+// 6. Decoupled `CatalogPublish` vs `ExternalSend` passkey locks so catalog promotion works under global email stop `A7` with 0 outbound emails.
+// 7. Strict category/schema validation, `CE-SCOPE-20` scope isolation, and duplicate URL/slug/CID collision guard.
+
+pub const SUBMIT_APPROVE_URI: str = "ce://approve"
+pub const SUBMIT_PASSKEY_CATALOG_PREFIX: str = "passkey:CatalogPublish:"
+pub const SUBMIT_PASSKEY_PAY_PREFIX: str = "passkey:Pay:"
+pub const SUBMIT_PASSKEY_EXTERNAL_SEND_PREFIX: str = "passkey:ExternalSend:"
+pub const SUBMIT_PASSKEY_SIGN_LEGAL_PREFIX: str = "passkey:SignLegal:"
+pub const SUBMIT_PASSKEY_PERMANENT_DELETE_PREFIX: str = "passkey:PermanentDelete:"
+pub const SUBMIT_MIN_SIG_SUFFIX_LEN: u64 = 16
+
+pub const SUBMIT_MIN_TITLE_LEN: u64 = 3
+pub const SUBMIT_MAX_TITLE_LEN: u64 = 120
+pub const SUBMIT_MIN_SUMMARY_LEN: u64 = 16
+pub const SUBMIT_MAX_SUMMARY_LEN: u64 = 600
+pub const SUBMIT_MIN_CREATOR_LEN: u64 = 2
+pub const SUBMIT_MAX_CREATOR_LEN: u64 = 80
+pub const SUBMIT_MIN_SLUG_LEN: u64 = 2
+pub const SUBMIT_MAX_SLUG_LEN: u64 = 64
+pub const SUBMIT_MAX_TAGS: u64 = 8
+pub const SUBMIT_MAX_TAG_LEN: u64 = 40
+pub const SUBMIT_READY_THRESHOLD: u32 = 60
+pub const SUBMIT_LOW_SIGNAL_CAP: u32 = 25
+pub const SUBMIT_HUMANIZE_MIN_PCT: u32 = 90
+
+pub const SCORE_FLAG_SCHEMA_AND_URL: u32 = 1
+pub const SCORE_FLAG_LIVE_PROBE_OK: u32 = 2
+pub const SCORE_FLAG_REPO_OR_DIGEST: u32 = 4
+pub const SCORE_FLAG_PRICING_OR_FULFILLMENT: u32 = 8
+pub const SCORE_FLAG_DOMAIN_MATCH: u32 = 16
+pub const SCORE_FLAG_ALL_MASK: u32 = 31
+
+pub const SUBMIT_STATE_SUBMITTED: u8 = 0u8
+pub const SUBMIT_STATE_VERIFIED_STAGED: u8 = 1u8
+pub const SUBMIT_STATE_APPROVED_PROMOTED: u8 = 2u8
+pub const SUBMIT_STATE_REJECTED: u8 = 3u8
+pub const SUBMIT_STATE_NEEDS_INFO: u8 = 4u8
+
+/// Submission ingress channel.
+@derive(Copy, Eq, std.Json)
+pub enum SubmitChannel {
+    WebForm,
+    McpTool,
+    CeScaleDirect,
+}
+
+/// Fail-closed lifecycle state of a `/submit/` candidate listing.
+@derive(Copy, Eq, std.Json)
+pub enum SubmitState {
+    Submitted,
+    VerifiedStaged,
+    ApprovedPromoted,
+    Rejected,
+    NeedsInfo,
+}
+
+/// Submitter domain-ownership provenance surfaced on `ce://approve` review cards.
+@derive(Copy, Eq, std.Json)
+pub enum SpeakerProvenance {
+    VerifiedDomainMatch,
+    RoleInboxSameDomain,
+    FreeMailUnverified,
+    CompanyOnlyUnknown,
+}
+
+/// Duplicate / collision detection result against the read-only catalog & staging index.
+@derive(Copy, Eq, std.Json)
+pub enum DuplicateStatus {
+    Unique,
+    DuplicateUrl,
+    DuplicateSlug,
+    DuplicateCid,
+}
+
+/// Action advised for duplicate/collision results.
+@derive(Copy, Eq, std.Json)
+pub enum DuplicateAction {
+    CreateStaged,
+    MergeOrUpdate,
+    RejectCollision,
+}
+
+/// Hardware passkey lock class enforced at `ce://approve`.
+@derive(Copy, Eq, std.Json)
+pub enum PasskeyLockKind {
+    CatalogPublish,
+    Pay,
+    SignLegal,
+    PermanentDelete,
+    ExternalSend,
+}
+
+/// Fail-closed error taxonomy for `/submit/` verification, staging, promotion, and welcome email.
+@derive(Eq, std.Json)
+pub enum SubmitError {
+    InvalidField,
+    SecretOrLoopbackDetected,
+    EmptyOrgId,
+    ScopeEscalation,
+    SpoofedHandle,
+    InvalidUri,
+    ReservedRfc2606Domain,
+    InvalidRepoRef,
+    InvalidDigest,
+    InvalidPerkExpiry,
+    ExpiredPerk,
+    IncompatibleFulfillment,
+    DuplicateUrlCollision,
+    DuplicateSlugCollision,
+    DuplicateCidCollision,
+    InvalidStateTransition,
+    PasskeyRequired { lock: PasskeyLockKind, approve_uri: str },
+    GlobalEmailStopA7Active,
+    HumanizeThresholdNotMet,
+    InvalidReceiptDigest,
+}
+
+/// Candidate marketplace submission payload from `/submit/` web form, MCP, or `ce-scale`.
+@derive(Eq, std.Json)
+pub struct SubmissionDraft {
+    pub submission_id: str,
+    pub slug: str,
+    pub channel: SubmitChannel,
+    pub visibility: CeScope,
+    pub org_id: str,
+    pub has_org_cap_grant: bool,
+    pub vertical: MarketVertical,
+    pub fulfillment_mode: FulfillmentMode,
+    pub title: str,
+    pub summary: str,
+    pub source_url: str,
+    pub repo_ref: str,
+    pub creator_name: str,
+    pub account_kind: AccountKind,
+    pub contact_channel: str,
+    pub currency: Currency,
+    pub price_minor: u64,
+    pub enable_paid_escrow: bool,
+    pub live_probe_ok: bool,
+    pub tags: Vec<str>,
+    pub claimed_digest_hex: str,
+    pub perk_expiry_utc: Option<str>,
+    pub card_required: Option<bool>,
+    pub idempotency_key: str,
+    pub submitted_at_s: u64,
+}
+
+/// Read-only snapshot of existing catalog URLs, slugs, and staged CIDs for collision checks.
+@derive(Eq, std.Json)
+pub struct SubmitCatalogIndex {
+    pub existing_urls: Vec<str>,
+    pub existing_slugs: Vec<str>,
+    pub existing_cids: Vec<str>,
+}
+
+/// Deterministic dry-run verification verdict (`submit_verify`).
+@derive(Eq, std.Json)
+pub struct VerificationVerdict {
+    pub ok: bool,
+    pub state: SubmitState,
+    pub readiness_score: u32,
+    pub low_signal: bool,
+    pub notify_operator: bool,
+    pub duplicate_status: DuplicateStatus,
+    pub duplicate_action: DuplicateAction,
+    pub normalized_url: str,
+    pub speaker_provenance: SpeakerProvenance,
+    pub provenance_warning: Option<str>,
+    pub perk_expiry_utc: Option<str>,
+    pub card_required: Option<bool>,
+    pub issues: Vec<str>,
+    pub blake3_hex: str,
+    pub blake3_cid: str,
+    pub receipt_id: str,
+}
+
+/// Passkey-gated staging queue record (`submit_stage`). Never auto-approves or triggers ExternalSend.
+@derive(Eq, std.Json)
+pub struct ApprovalQueueEnvelope {
+    pub receipt_id: str,
+    pub submission_id: str,
+    pub slug: str,
+    pub channel: SubmitChannel,
+    pub visibility: CeScope,
+    pub org_id: str,
+    pub vertical: MarketVertical,
+    pub fulfillment_mode: FulfillmentMode,
+    pub title: str,
+    pub normalized_url: str,
+    pub currency: Currency,
+    pub price_minor: u64,
+    pub state: SubmitState,
+    pub readiness_score: u32,
+    pub low_signal: bool,
+    pub notify_operator: bool,
+    pub speaker_provenance: SpeakerProvenance,
+    pub provenance_warning: Option<str>,
+    pub perk_expiry_utc: Option<str>,
+    pub card_required: Option<bool>,
+    pub duplicate_status: DuplicateStatus,
+    pub blake3_hex: str,
+    pub blake3_cid: str,
+    pub approve_uri: str,
+    pub required_catalog_lock: PasskeyLockKind,
+    pub requires_pay_lock: bool,
+    pub welcome_email_lock: PasskeyLockKind,
+    pub auto_approved: bool,
+    pub external_send_triggered: bool,
+    pub created_at_s: u64,
+    pub updated_at_s: u64,
+}
+
+/// Redacted public status view (`submit_queue_status`) stripping private contact details.
+@derive(Eq, std.Json)
+pub struct SanitizedQueueStatus {
+    pub receipt_id: str,
+    pub submission_id: str,
+    pub slug: str,
+    pub state: SubmitState,
+    pub readiness_score: u32,
+    pub speaker_provenance: SpeakerProvenance,
+    pub provenance_warning: Option<str>,
+    pub blake3_cid: str,
+    pub approve_uri: str,
+    pub updated_at_s: u64,
+}
+
+/// Verified catalog-promotion receipt (`submit_promote`). Strictly decoupled from `ExternalSend`.
+@derive(Eq, std.Json)
+pub struct PromotionReceipt {
+    pub receipt_id: str,
+    pub submission_id: str,
+    pub slug: str,
+    pub state: SubmitState,
+    pub catalog_published: bool,
+    pub emails_sent: u32,
+    pub external_send_triggered: bool,
+    pub email_stop_a7_respected: bool,
+    pub catalog_sig_ref: str,
+    pub pay_sig_ref: Option<str>,
+    pub approve_uri: str,
+    pub submission_cid: str,
+    pub promotion_blake3: str,
+    pub promoted_at_s: u64,
+}
+
+/// Separate optional welcome-email authorization receipt (`submit_welcome_email`).
+@derive(Eq, std.Json)
+pub struct WelcomeEmailReceipt {
+    pub receipt_id: str,
+    pub submission_id: str,
+    pub humanize_score_pct: u32,
+    pub external_send_sig_ref: str,
+    pub approve_uri: str,
+    pub email_dispatched_cid: str,
+    pub sent_at_s: u64,
+}
+
+// === Internal pure helpers ===
+
+priv fn sv_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn sv_is_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn sv_is_alpha(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+priv fn sv_is_alnum(b: u8) -> bool {
+    sv_is_alpha(b) || sv_is_digit(b)
+}
+
+priv fn sv_is_word_byte(b: u8) -> bool {
+    sv_is_alnum(b) || b == 95
+}
+
+priv fn sv_contains_prefixed(haystack: str, needle: str) -> bool {
+    let pos: u64 = 0
+    while pos < haystack.len() {
+        let idx = haystack.find_from(needle, pos) catch { NotFound { .. } => return false }
+        let boundary_ok = if idx == 0 {
+            true
+        } else {
+            !sv_is_word_byte(haystack.byte(idx - 1))
+        }
+        if boundary_ok {
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Detects US SSN format `DDD-DD-DDDD` bounded by non-digits (never false-positives on `YYYY-MM-DD`).
+priv fn sv_contains_us_ssn(s: str) -> bool {
+    if s.len() < 11 {
+        return false
+    }
+    let last_start = s.len() - 11
+    for i in 0..=last_start {
+        let left_ok = if i == 0 { true } else { !sv_is_digit(s.byte(i - 1)) }
+        let right_ok = if i + 11 == s.len() { true } else { !sv_is_digit(s.byte(i + 11)) }
+        if left_ok
+            && right_ok
+            && sv_is_digit(s.byte(i))
+            && sv_is_digit(s.byte(i + 1))
+            && sv_is_digit(s.byte(i + 2))
+            && s.byte(i + 3) == 45
+            && sv_is_digit(s.byte(i + 4))
+            && sv_is_digit(s.byte(i + 5))
+            && s.byte(i + 6) == 45
+            && sv_is_digit(s.byte(i + 7))
+            && sv_is_digit(s.byte(i + 8))
+            && sv_is_digit(s.byte(i + 9))
+            && sv_is_digit(s.byte(i + 10))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sv_has_html_or_script(s: str) -> bool {
+    let low = ascii_lower(s)
+    low.contains("<script")
+        || low.contains("</script")
+        || low.contains("<iframe")
+        || low.contains("<object")
+        || low.contains("<embed")
+        || low.contains("<svg")
+        || low.contains("<img")
+        || low.contains("javascript:")
+        || low.contains("onerror=")
+        || low.contains("onload=")
+}
+
+priv fn sv_has_disallowed_summary_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let allowed_ws = b == 9 || b == 10 || b == 13
+        if (b < 32 && !allowed_ws) || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sv_contains_aws_sts_asia(s: str) -> bool {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let idx = s.find_from("ASIA", pos) catch { NotFound { .. } => return false }
+        let left_ok = if idx == 0 { true } else { !sv_is_word_byte(s.byte(idx - 1)) }
+        if left_ok && idx + 20 <= s.len() {
+            let all_upper_alnum = true
+            let has_digit = false
+            for k in 4..20 {
+                let b = s.byte(idx + k)
+                let is_u = b >= 65 && b <= 90
+                let is_d = sv_is_digit(b)
+                if !is_u && !is_d {
+                    all_upper_alnum = false
+                    break
+                }
+                if is_d {
+                    has_digit = true
+                }
+            }
+            if all_upper_alnum && has_digit {
+                return true
+            }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Fail-closed 10-family secret/PII detector + loopback, SSRF metadata, and local filesystem path guard.
+pub fn contains_submit_secret_or_local_leak(text: str) -> bool {
+    if contains_secret_or_loopback(text) {
+        return true
+    }
+    let low = ascii_lower(text)
+
+    // Loopback, SSRF link-local/metadata, and local filesystem path leaks
+    if low.contains("127.0.0.1")
+        || low.contains("://localhost")
+        || low.contains("[::1]")
+        || low.contains("0.0.0.0")
+        || low.contains("169.254.")
+        || low.contains("file://")
+        || low.contains("/users/")
+        || low.contains("/home/")
+        || low.contains("c:\\users\\")
+        || low.contains("~/.ssh")
+        || low.contains("/etc/passwd")
+        || low.contains("/etc/shadow")
+    {
+        return true
+    }
+
+    // Bare localhost token check (e.g. "localhost:8080" or "localhost")
+    if sv_contains_prefixed(low, "localhost:") || low.trim() == "localhost" {
+        return true
+    }
+
+    // Additional 10-family secret/token prefixes & credentialed URIs
+    if sv_contains_prefixed(low, "sk_live_")
+        || sv_contains_prefixed(low, "sk_test_")
+        || sv_contains_prefixed(low, "rk_live_")
+        || sv_contains_prefixed(low, "pk_live_")
+        || sv_contains_prefixed(low, "whsec_")
+        || sv_contains_prefixed(text, "AIza")
+        || sv_contains_aws_sts_asia(text)
+        || sv_contains_prefixed(low, "xoxa-")
+        || sv_contains_prefixed(low, "xoxr-")
+        || sv_contains_prefixed(low, "xapp-")
+        || sv_contains_prefixed(low, "npm_")
+        || sv_contains_prefixed(low, "pypi-")
+        || sv_contains_prefixed(low, "cfat_")
+        || sv_contains_prefixed(low, "hf_")
+        || sv_contains_prefixed(low, "sq0atp-")
+        || sv_contains_prefixed(low, "sq0csp-")
+        || low.contains("eyjhbgcioi")
+        || low.contains("authorization: basic ")
+        || low.contains("begin dsa private key")
+        || low.contains("postgres://")
+        || low.contains("postgresql://")
+        || low.contains("mysql://")
+        || low.contains("mongodb+srv://")
+        || low.contains("redis://")
+    {
+        return true
+    }
+
+    // Sensitive credential & PII key-value leaks
+    if low.contains("password=")
+        || low.contains("passwd=")
+        || low.contains("api_key=")
+        || low.contains("secret_key=")
+        || low.contains("private_key=")
+        || low.contains("client_secret=")
+        || low.contains("access_token=")
+        || low.contains("ssn=")
+        || low.contains("personnummer=")
+        || sv_contains_us_ssn(text)
+    {
+        return true
+    }
+
+    false
+}
+
+/// Checks whether a lowercase hostname is an RFC 2606 reserved test/example domain
+/// (`example.com`, `example.net`, `example.org`, `*.example`, `*.test`, `*.invalid`, `*.localhost`).
+pub fn is_rfc2606_reserved_domain(host: str) -> bool {
+    let low = ascii_lower(host.trim())
+    if low.is_empty() {
+        return false
+    }
+    low == "example.com"
+        || low.ends_with(".example.com")
+        || low == "example.net"
+        || low.ends_with(".example.net")
+        || low == "example.org"
+        || low.ends_with(".example.org")
+        || low == "example"
+        || low.ends_with(".example")
+        || low == "test"
+        || low.ends_with(".test")
+        || low == "invalid"
+        || low.ends_with(".invalid")
+        || low.ends_with(".localhost")
+}
+
+priv fn sv_parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !sv_is_digit(b) {
+            return .None
+        }
+        let digit = (b - 48).to_u64()
+        if acc > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        acc = acc * 10 + digit
+    }
+    .Some(acc)
+}
+
+priv fn sv_is_ipv4_literal(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let .Some(oct) = sv_parse_u64_digits(parts[i]) else {
+            return false
+        }
+        if oct > 255 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sv_is_private_or_loopback_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let .Some(a) = sv_parse_u64_digits(parts[0]) else { return false }
+    let .Some(b) = sv_parse_u64_digits(parts[1]) else { return false }
+    let .Some(c) = sv_parse_u64_digits(parts[2]) else { return false }
+    let .Some(d) = sv_parse_u64_digits(parts[3]) else { return false }
+    if a > 255 || b > 255 || c > 255 || d > 255 {
+        return false
+    }
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 100 && b >= 64 && b <= 127)
+}
+
+priv fn sv_is_valid_dns_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || n > 63 {
+        return false
+    }
+    if label.byte(0) == 45 || label.byte(n - 1) == 45 {
+        return false
+    }
+    for i in 0..n {
+        let b = label.byte(i)
+        if !sv_is_alnum(b) && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sv_is_valid_tld(tld: str) -> bool {
+    if tld.len() < 2 || tld.len() > 24 {
+        return false
+    }
+    for i in 0..tld.len() {
+        if !sv_is_alpha(tld.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sv_is_valid_public_dns_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
+    }
+    if host.byte(0) == 46 || host.byte(host.len() - 1) == 46 {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    for i in 0..parts.len() {
+        if !sv_is_valid_dns_label(parts[i]) {
+            return false
+        }
+    }
+    sv_is_valid_tld(parts[parts.len() - 1])
+}
+
+/// Extracts the lowercase hostname from a validated `https://` or `ce://` URI.
+pub fn extract_submit_url_host(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.starts_with("https://") {
+        let rest = trimmed[8..trimmed.len()]
+        let end = rest.len()
+        let slash = rest.find("/") catch { NotFound { .. } => end }
+        let qmark = rest.find("?") catch { NotFound { .. } => end }
+        let hash = rest.find("#") catch { NotFound { .. } => end }
+        let auth_end = slash
+        if qmark < auth_end {
+            auth_end = qmark
+        }
+        if hash < auth_end {
+            auth_end = hash
+        }
+        let authority = rest[0..auth_end]
+        if authority.is_empty() {
+            return .None
+        }
+        let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+        let host = ascii_lower(authority[0..colon].clone())
+        if host.is_empty() { .None } else { .Some(host) }
+    } else if trimmed.starts_with("ce://") {
+        let rest = trimmed[5..trimmed.len()]
+        let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+        let raw_host = rest[0..slash]
+        let at_idx = raw_host.find("@") catch { NotFound { .. } => raw_host.len() }
+        let slug = ascii_lower(raw_host[0..at_idx].clone())
+        if slug.is_empty() { .None } else { .Some(slug) }
+    } else {
+        .None
+    }
+}
+
+/// Fail-closed validation of `source_url`: accepts canonical public `https://` non-IP non-RFC2606 URLs
+/// or valid `ce://` capability URIs (including v0.7.0 `@pub16` DID suffixes).
+pub fn validate_public_submit_url(url: str) fails { SubmitError } {
+    if url.is_empty() || url.len() > 2048 {
+        fail .InvalidUri
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 {
+            fail .InvalidUri
+        }
+    }
+    if contains_submit_secret_or_local_leak(url) {
+        fail .SecretOrLoopbackDetected
+    }
+
+    if url.starts_with("ce://") {
+        if !is_valid_ce_uri(url) {
+            fail .InvalidUri
+        }
+        let .Some(host) = extract_submit_url_host(url) else {
+            fail .InvalidUri
+        }
+        if is_rfc2606_reserved_domain(host) {
+            fail .ReservedRfc2606Domain
+        }
+        return
+    }
+
+    if !url.starts_with("https://") {
+        fail .InvalidUri
+    }
+
+    let rest = url[8..url.len()]
+    let end = rest.len()
+    let slash = rest.find("/") catch { NotFound { .. } => end }
+    let qmark = rest.find("?") catch { NotFound { .. } => end }
+    let hash = rest.find("#") catch { NotFound { .. } => end }
+    let auth_end = slash
+    if qmark < auth_end {
+        auth_end = qmark
+    }
+    if hash < auth_end {
+        auth_end = hash
+    }
+    let authority = rest[0..auth_end]
+    if authority.is_empty()
+        || authority.contains("@")
+        || authority.contains("[")
+        || authority.contains("]")
+    {
+        fail .InvalidUri
+    }
+
+    let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+    let host_raw = authority[0..colon].clone()
+    if colon < authority.len() {
+        let port = authority[colon + 1..authority.len()]
+        // Only default HTTPS port 443 allowed to prevent SSRF port probing.
+        if port != "443" {
+            fail .InvalidUri
+        }
+    }
+
+    let host = ascii_lower(host_raw)
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localdomain") {
+        fail .SecretOrLoopbackDetected
+    }
+    if is_rfc2606_reserved_domain(host) {
+        fail .ReservedRfc2606Domain
+    }
+    if sv_is_private_or_loopback_ipv4(host) {
+        fail .SecretOrLoopbackDetected
+    }
+    if sv_is_ipv4_literal(host) {
+        fail .InvalidUri
+    }
+    if !sv_is_valid_public_dns_host(host) {
+        fail .InvalidUri
+    }
+
+    // Reject path traversal segments in HTTPS path
+    if slash < end {
+        let path_end = end
+        if qmark > slash && qmark < path_end {
+            path_end = qmark
+        }
+        if hash > slash && hash < path_end {
+            path_end = hash
+        }
+        let path = rest[slash + 1..path_end].clone()
+        let segs = path.split("/")
+        for i in 0..segs.len() {
+            if segs[i] == ".." || segs[i] == "." {
+                fail .InvalidUri
+            }
+        }
+    }
+}
+
+/// Boolean helper for public submit URL validation (delegated by FFI).
+pub fn is_valid_public_submit_url(url: str) -> bool {
+    let res = try validate_public_submit_url(url)
+    res.is_ok()
+}
+
+/// Canonical URL normalizer for deduplication: lowercases scheme + host, strips `:443`,
+/// strips fragments `#...`, strips tracking params (`utm_*`, `ref`, `fbclid`, `gclid`),
+/// and trims trailing `/`.
+pub fn normalize_submit_url(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.starts_with("ce://") {
+        let rest = trimmed[5..trimmed.len()]
+        let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+        let host = ascii_lower(rest[0..slash].clone())
+        let path = if slash < rest.len() {
+            rest[slash..rest.len()].clone()
+        } else {
+            ""
+        }
+        while path.len() > 1 && path.ends_with("/") {
+            path = path[0..path.len() - 1].clone()
+        }
+        if path == "/" {
+            path = ""
+        }
+        return "ce://$host$path"
+    }
+    if !trimmed.starts_with("https://") {
+        return ascii_lower(trimmed)
+    }
+
+    let rest = trimmed[8..trimmed.len()]
+    let hash_idx = rest.find("#") catch { NotFound { .. } => rest.len() }
+    let no_frag = rest[0..hash_idx]
+    let q_idx = no_frag.find("?") catch { NotFound { .. } => no_frag.len() }
+    let before_q = no_frag[0..q_idx]
+    let slash_idx = before_q.find("/") catch { NotFound { .. } => before_q.len() }
+
+    let authority = before_q[0..slash_idx]
+    let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+    let host = ascii_lower(authority[0..colon].clone())
+    if host.starts_with("www.") && host.len() > 4 {
+        host = host[4..host.len()].clone()
+    }
+
+    let path = if slash_idx < before_q.len() {
+        before_q[slash_idx..before_q.len()].clone()
+    } else {
+        ""
+    }
+    while path.len() > 1 && path.ends_with("/") {
+        path = path[0..path.len() - 1].clone()
+    }
+    if path == "/" {
+        path = ""
+    }
+
+    let kept_query: Vec<str> = []
+    if q_idx < no_frag.len() {
+        let raw_q = no_frag[q_idx + 1..no_frag.len()].clone()
+        let pairs = raw_q.split("&")
+        for i in 0..pairs.len() {
+            let p = pairs[i]
+            if p.is_empty() {
+                continue
+            }
+            let eq = p.find("=") catch { NotFound { .. } => p.len() }
+            let key = ascii_lower(p[0..eq].clone())
+            let is_tracking = key.starts_with("utm_")
+                || key == "ref"
+                || key == "fbclid"
+                || key == "gclid"
+            if !is_tracking {
+                kept_query.push(p.clone())
+            }
+        }
+    }
+
+    if kept_query.is_empty() {
+        "https://$host$path"
+    } else {
+        let qstr = std.text.join(kept_query, "&")
+        "https://$host$path?$qstr"
+    }
+}
+
+priv fn sv_is_freemail_domain(domain: str) -> bool {
+    let low = ascii_lower(domain.trim())
+    low == "gmail.com"
+        || low == "googlemail.com"
+        || low == "outlook.com"
+        || low == "hotmail.com"
+        || low == "live.com"
+        || low == "yahoo.com"
+        || low == "icloud.com"
+        || low == "me.com"
+        || low == "proton.me"
+        || low == "protonmail.com"
+        || low == "aol.com"
+        || low == "gmx.com"
+        || low == "mail.com"
+        || low == "yandex.com"
+        || low == "zoho.com"
+        || low == "fastmail.com"
+}
+
+priv fn sv_is_role_inbox_local(local_part: str) -> bool {
+    let low = ascii_lower(local_part.trim())
+    low == "hello"
+        || low == "info"
+        || low == "support"
+        || low == "team"
+        || low == "contact"
+        || low == "sales"
+        || low == "rfq"
+        || low == "admin"
+        || low == "billing"
+        || low == "founders"
+        || low == "press"
+        || low == "ops"
+        || low == "help"
+        || low == "hi"
+        || low == "mail"
+        || low == "office"
+        || low == "noreply"
+        || low == "no-reply"
+}
+
+priv fn sv_is_bare_public_suffix(domain: str) -> bool {
+    domain == "co.uk"
+        || domain == "org.uk"
+        || domain == "com.au"
+        || domain == "co.jp"
+        || domain == "co.kr"
+        || domain == "com.cn"
+        || domain == "co.ke"
+}
+
+priv fn sv_domains_match(email_domain: str, url_host: str) -> bool {
+    let ed = ascii_lower(email_domain.trim())
+    let uh = ascii_lower(url_host.trim())
+    if uh.starts_with("www.") && uh.len() > 4 {
+        uh = uh[4..uh.len()].clone()
+    }
+    if ed.is_empty() || uh.is_empty() || !ed.contains(".") || sv_is_bare_public_suffix(ed) {
+        return false
+    }
+    if ed == uh {
+        return true
+    }
+    if uh.ends_with(".$ed") {
+        return true
+    }
+    if ed.ends_with(".$uh") && uh.contains(".") && !sv_is_bare_public_suffix(uh) {
+        return true
+    }
+    false
+}
+
+/// Classifies submitter `SpeakerProvenance` from `contact_channel` vs. `source_url` host.
+pub fn classify_speaker_provenance(contact_channel: str, source_url: str) -> SpeakerProvenance {
+    let contact = contact_channel.trim()
+    if contact.is_empty() {
+        return SpeakerProvenance.CompanyOnlyUnknown
+    }
+
+    // Native DID provenance on `ce://<slug>@<pub16>` URIs
+    if source_url.starts_with("ce://") && contact.starts_with("did:ce:") {
+        let did_suffix = ascii_lower(contact[7..contact.len()].clone())
+        let rest = source_url[5..source_url.len()]
+        let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+        let raw_host = rest[0..slash]
+        let at_opt = raw_host.find("@") catch { NotFound { .. } => raw_host.len() }
+        if at_opt < raw_host.len() {
+            let pub_hex = ascii_lower(raw_host[at_opt + 1..raw_host.len()].clone())
+            if !pub_hex.is_empty() && did_suffix == pub_hex {
+                return SpeakerProvenance.VerifiedDomainMatch
+            }
+        }
+    }
+
+    let at_idx = contact.find("@") catch { NotFound { .. } => return SpeakerProvenance.CompanyOnlyUnknown }
+    if at_idx == 0 || at_idx + 1 >= contact.len() {
+        return SpeakerProvenance.CompanyOnlyUnknown
+    }
+    let local_part = contact[0..at_idx].trim()
+    let domain_part = ascii_lower(contact[at_idx + 1..contact.len()].trim())
+    if local_part.is_empty()
+        || domain_part.is_empty()
+        || domain_part.contains("@")
+        || domain_part.contains(" ")
+        || !domain_part.contains(".")
+    {
+        return SpeakerProvenance.CompanyOnlyUnknown
+    }
+
+    let url_host_opt = extract_submit_url_host(source_url)
+    if url_host_opt is .Some(url_host) {
+        if sv_domains_match(domain_part, url_host) {
+            if sv_is_role_inbox_local(local_part) {
+                return SpeakerProvenance.RoleInboxSameDomain
+            }
+            return SpeakerProvenance.VerifiedDomainMatch
+        }
+    }
+
+    if sv_is_freemail_domain(domain_part) {
+        return SpeakerProvenance.FreeMailUnverified
+    }
+
+    SpeakerProvenance.CompanyOnlyUnknown
+}
+
+/// Returns an operator review warning for unverified provenance classes (`ce://approve` card).
+pub fn provenance_review_warning(prov: SpeakerProvenance) -> Option<str> {
+    match prov {
+        SpeakerProvenance.VerifiedDomainMatch => .None,
+        SpeakerProvenance.RoleInboxSameDomain => .None,
+        SpeakerProvenance.FreeMailUnverified => {
+            .Some("FreeMailUnverified: consumer freemail contact does not prove ownership of source_url domain")
+        }
+        SpeakerProvenance.CompanyOnlyUnknown => {
+            .Some("CompanyOnlyUnknown: no verifiable sender-domain match for source_url ownership")
+        }
+    }
+}
+
+// === Pure UTC calendar parser for `/deals/` `perk_expiry_utc` ===
+
+priv fn sv_is_leap_year(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn sv_days_in_month(y: u64, m: u64) -> u64 {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+        31
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else if m == 2 {
+        if sv_is_leap_year(y) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+priv fn sv_days_since_unix_epoch(y: u64, m: u64, d: u64) -> u64 {
+    let days: u64 = 0
+    for yr in 1970..y {
+        days += if sv_is_leap_year(yr) { 366 } else { 365 }
+    }
+    for mo in 1..m {
+        days += sv_days_in_month(y, mo)
+    }
+    days + (d - 1)
+}
+
+/// Parses `YYYY-MM-DD` (end-of-day UTC `23:59:59Z`) or `YYYY-MM-DDTHH:MM:SSZ` into Unix epoch seconds.
+pub fn parse_perk_expiry_utc_s(ts: str) -> u64 fails { SubmitError } {
+    let s = ts.trim()
+    let is_date_only = s.len() == 10
+    let is_rfc3339 = s.len() == 20
+    if !is_date_only && !is_rfc3339 {
+        fail .InvalidPerkExpiry
+    }
+    if s.byte(4) != 45 || s.byte(7) != 45 {
+        fail .InvalidPerkExpiry
+    }
+    let .Some(year) = sv_parse_u64_digits(s[0..4].clone()) else { fail .InvalidPerkExpiry }
+    let .Some(month) = sv_parse_u64_digits(s[5..7].clone()) else { fail .InvalidPerkExpiry }
+    let .Some(day) = sv_parse_u64_digits(s[8..10].clone()) else { fail .InvalidPerkExpiry }
+    if year < 1970 || year > 2199 || month < 1 || month > 12 {
+        fail .InvalidPerkExpiry
+    }
+    let max_day = sv_days_in_month(year, month)
+    if day < 1 || day > max_day {
+        fail .InvalidPerkExpiry
+    }
+
+    let hour: u64 = 23
+    let minute: u64 = 59
+    let second: u64 = 59
+    if is_rfc3339 {
+        let sep = s.byte(10)
+        if (sep != 84 && sep != 116)
+            || s.byte(13) != 58
+            || s.byte(16) != 58
+            || (s.byte(19) != 90 && s.byte(19) != 122)
+        {
+            fail .InvalidPerkExpiry
+        }
+        let .Some(h) = sv_parse_u64_digits(s[11..13].clone()) else { fail .InvalidPerkExpiry }
+        let .Some(mi) = sv_parse_u64_digits(s[14..16].clone()) else { fail .InvalidPerkExpiry }
+        let .Some(se) = sv_parse_u64_digits(s[17..19].clone()) else { fail .InvalidPerkExpiry }
+        if h > 23 || mi > 59 || se > 59 {
+            fail .InvalidPerkExpiry
+        }
+        hour = h
+        minute = mi
+        second = se
+    }
+
+    let days = sv_days_since_unix_epoch(year, month, day)
+    days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+// === Slug, tag, repo, low-signal & score helpers ===
+
+pub fn is_valid_submit_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n < SUBMIT_MIN_SLUG_LEN || n > SUBMIT_MAX_SLUG_LEN {
+        return false
+    }
+    if slug.byte(0) == 45 || slug.byte(n - 1) == 45 {
+        return false
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = slug.byte(i)
+        if !sv_is_lower(b) && !sv_is_digit(b) && b != 45 {
+            return false
+        }
+        if b == 45 && prev_dash {
+            return false
+        }
+        prev_dash = b == 45
+    }
+    true
+}
+
+priv fn sv_is_valid_submit_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0 || n > SUBMIT_MAX_TAG_LEN {
+        return false
+    }
+    if tag.byte(0) == 45 || tag.byte(n - 1) == 45 {
+        return false
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = tag.byte(i)
+        if !sv_is_lower(b) && !sv_is_digit(b) && b != 45 {
+            return false
+        }
+        if b == 45 && prev_dash {
+            return false
+        }
+        prev_dash = b == 45
+    }
+    true
+}
+
+pub fn is_valid_submit_repo_ref(repo_ref: str) -> bool {
+    if repo_ref.is_empty() {
+        return true
+    }
+    if has_ctrl_char(repo_ref) || contains_submit_secret_or_local_leak(repo_ref) {
+        return false
+    }
+    if is_valid_ce_git_uri(repo_ref) {
+        return true
+    }
+    if is_valid_github_repo(repo_ref) {
+        return true
+    }
+    if repo_ref.starts_with("https://github.com/") {
+        let slug = repo_ref[19..repo_ref.len()].clone()
+        while slug.ends_with("/") && slug.len() > 1 {
+            slug = slug[0..slug.len() - 1].clone()
+        }
+        return is_valid_github_repo(slug)
+    }
+    if repo_ref.starts_with("github.com/") {
+        let slug = repo_ref[11..repo_ref.len()].clone()
+        while slug.ends_with("/") && slug.len() > 1 {
+            slug = slug[0..slug.len() - 1].clone()
+        }
+        return is_valid_github_repo(slug)
+    }
+    false
+}
+
+/// Pure Blood spam & link-farm directory-broker classifier (Spec §4.1: `submi.io`-style noise).
+pub fn is_low_signal_directory_pitch(draft: SubmissionDraft) -> bool {
+    let url_low = ascii_lower(draft.source_url)
+    let title_low = ascii_lower(draft.title)
+    let sum_low = ascii_lower(draft.summary)
+    let contact_low = ascii_lower(draft.contact_channel)
+
+    url_low.contains("submi.io")
+        || contact_low.contains("submi.io")
+        || title_low.contains("directory blast")
+        || sum_low.contains("submit your startup to 100")
+        || sum_low.contains("guaranteed backlinks")
+        || sum_low.contains("buy backlinks")
+        || sum_low.contains("seo directory blast")
+        || sum_low.contains("link farm")
+}
+
+/// Deterministic integer `0..=100` readiness score from bit flags (`0..=31`).
+/// Returns `std.u32.MAX` if any unknown flag bits are set.
+pub fn compute_submission_readiness_score(flags: u32) -> u32 {
+    if (flags & SCORE_FLAG_ALL_MASK) != flags {
+        return std.u32.MAX
+    }
+    let score: u32 = 0
+    if (flags & SCORE_FLAG_SCHEMA_AND_URL) != 0 {
+        score += 40
+    }
+    if (flags & SCORE_FLAG_LIVE_PROBE_OK) != 0 {
+        score += 20
+    }
+    if (flags & SCORE_FLAG_REPO_OR_DIGEST) != 0 {
+        score += 15
+    }
+    if (flags & SCORE_FLAG_PRICING_OR_FULFILLMENT) != 0 {
+        score += 15
+    }
+    if (flags & SCORE_FLAG_DOMAIN_MATCH) != 0 {
+        score += 10
+    }
+    score
+}
+
+priv fn sv_is_valid_lower_digest64(hex: str) -> bool {
+    if hex.len() != 64 {
+        return false
+    }
+    let nonzero = false
+    for i in 0..64 {
+        let b = hex.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok {
+            return false
+        }
+        if b != 48 {
+            nonzero = true
+        }
+    }
+    nonzero
+}
+
+priv fn sv_channel_name(c: SubmitChannel) -> str {
+    match c {
+        .WebForm => "web_form",
+        .McpTool => "mcp_tool",
+        .CeScaleDirect => "ce_scale_direct",
+    }
+}
+
+priv fn sv_scope_name(s: CeScope) -> str {
+    match s {
+        .Public => "public",
+        .OrgInternal => "org_internal",
+        .DeviceLocal => "device_local",
+        .OwnerPrivate => "owner_private",
+        .CapabilityGated => "capability_gated",
+    }
+}
+
+priv fn sv_currency_name(c: Currency) -> str {
+    match c {
+        .Usd => "USD",
+        .Eur => "EUR",
+        .Kes => "KES",
+    }
+}
+
+priv fn sv_provenance_name(p: SpeakerProvenance) -> str {
+    match p {
+        .VerifiedDomainMatch => "verified_domain_match",
+        .RoleInboxSameDomain => "role_inbox_same_domain",
+        .FreeMailUnverified => "freemail_unverified",
+        .CompanyOnlyUnknown => "company_only_unknown",
+    }
+}
+
+priv fn sv_passkey_prefix(lock: PasskeyLockKind) -> str {
+    match lock {
+        .CatalogPublish => SUBMIT_PASSKEY_CATALOG_PREFIX,
+        .Pay => SUBMIT_PASSKEY_PAY_PREFIX,
+        .SignLegal => SUBMIT_PASSKEY_SIGN_LEGAL_PREFIX,
+        .PermanentDelete => SUBMIT_PASSKEY_PERMANENT_DELETE_PREFIX,
+        .ExternalSend => SUBMIT_PASSKEY_EXTERNAL_SEND_PREFIX,
+    }
+}
+
+/// Fail-closed hardware passkey validator for `ce://approve` locks.
+/// Rejects empty refs, missing prefix, short suffix (<16), control/whitespace chars, secrets,
+/// and bot/agent/auto/mock spoofed tokens.
+pub fn validate_submit_passkey_sig(
+    sig_ref: str,
+    lock: PasskeyLockKind,
+) fails { SubmitError } {
+    let prefix = sv_passkey_prefix(lock)
+    if !sig_ref.starts_with(prefix) {
+        fail .PasskeyRequired { lock: lock, approve_uri: SUBMIT_APPROVE_URI }
+    }
+    for i in 0..sig_ref.len() {
+        let b = sig_ref.byte(i)
+        if b <= 32 || b == 127 {
+            fail .PasskeyRequired { lock: lock, approve_uri: SUBMIT_APPROVE_URI }
+        }
+    }
+    if contains_submit_secret_or_local_leak(sig_ref) {
+        fail .SecretOrLoopbackDetected
+    }
+    let suffix = sig_ref[prefix.len()..sig_ref.len()]
+    if suffix.len() < SUBMIT_MIN_SIG_SUFFIX_LEN {
+        fail .PasskeyRequired { lock: lock, approve_uri: SUBMIT_APPROVE_URI }
+    }
+    let low = ascii_lower(suffix)
+    if low.contains("bot")
+        || low.contains("agent")
+        || low.contains("auto")
+        || low.contains("unsigned")
+        || low.contains("mock")
+        || low.contains("bypass")
+    {
+        fail .PasskeyRequired { lock: lock, approve_uri: SUBMIT_APPROVE_URI }
+    }
+}
+
+priv fn sv_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn sv_compute_submission_blake3(
+    submission_id: str,
+    slug: str,
+    channel: SubmitChannel,
+    visibility: CeScope,
+    org_id: str,
+    vertical: MarketVertical,
+    title: str,
+    normalized_url: str,
+    currency: Currency,
+    price_minor: u64,
+    prov: SpeakerProvenance,
+    perk_expiry_utc: Option<str>,
+    card_required: Option<bool>,
+    idempotency_key: str,
+) -> str {
+    let exp_s = match perk_expiry_utc {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let card_s = match card_required {
+        .Some(b) => if b { "true" } else { "false" },
+        .None => "none",
+    }
+    let vcode = vertical_code(vertical)
+    let seed = "ce.market.submit.v1.1|$submission_id|$slug|${sv_channel_name(channel)}|${sv_scope_name(visibility)}|$org_id|$vcode|$title|$normalized_url|${sv_currency_name(currency)}|$price_minor|${sv_provenance_name(prov)}|$exp_s|$card_s|$idempotency_key"
+    real_money_blake3_hex(seed)
+}
+
+// === Core Verification & Staging Engine ===
+
+/// Strictly read-only deterministic verification (`submit_verify`) against `SubmitCatalogIndex`.
+/// Never writes to the live catalog, never sends email, never triggers payouts.
+pub fn verify_submission(
+    draft: SubmissionDraft,
+    index: SubmitCatalogIndex,
+) -> VerificationVerdict fails { SubmitError } {
+    // 1. Control-char & 10-family secret/PII/loopback scan across EVERY text field first (fail-closed)
+    if has_ctrl_char(draft.submission_id)
+        || has_ctrl_char(draft.slug)
+        || has_ctrl_char(draft.org_id)
+        || has_ctrl_char(draft.title)
+        || has_ctrl_char(draft.source_url)
+        || has_ctrl_char(draft.repo_ref)
+        || has_ctrl_char(draft.creator_name)
+        || has_ctrl_char(draft.contact_channel)
+        || has_ctrl_char(draft.claimed_digest_hex)
+        || has_ctrl_char(draft.idempotency_key)
+        || sv_has_disallowed_summary_ctrl(draft.summary)
+    {
+        fail .InvalidField
+    }
+    if draft.perk_expiry_utc is .Some(exp_raw) {
+        if has_ctrl_char(exp_raw) {
+            fail .InvalidPerkExpiry
+        }
+        if contains_submit_secret_or_local_leak(exp_raw) {
+            fail .SecretOrLoopbackDetected
+        }
+    }
+    if contains_submit_secret_or_local_leak(draft.submission_id)
+        || contains_submit_secret_or_local_leak(draft.slug)
+        || contains_submit_secret_or_local_leak(draft.org_id)
+        || contains_submit_secret_or_local_leak(draft.title)
+        || contains_submit_secret_or_local_leak(draft.summary)
+        || contains_submit_secret_or_local_leak(draft.source_url)
+        || contains_submit_secret_or_local_leak(draft.repo_ref)
+        || contains_submit_secret_or_local_leak(draft.creator_name)
+        || contains_submit_secret_or_local_leak(draft.contact_channel)
+        || contains_submit_secret_or_local_leak(draft.claimed_digest_hex)
+        || contains_submit_secret_or_local_leak(draft.idempotency_key)
+    {
+        fail .SecretOrLoopbackDetected
+    }
+
+    // 2. Schema, length, HTML/script, and category/fulfillment bounds
+    if draft.submission_id.trim().is_empty() || !is_valid_submit_slug(draft.slug) {
+        fail .InvalidField
+    }
+    let title_t = draft.title.trim()
+    if title_t.len() < SUBMIT_MIN_TITLE_LEN
+        || title_t.len() > SUBMIT_MAX_TITLE_LEN
+        || sv_has_html_or_script(title_t)
+    {
+        fail .InvalidField
+    }
+    let sum_t = draft.summary.trim()
+    if sum_t.len() < SUBMIT_MIN_SUMMARY_LEN
+        || sum_t.len() > SUBMIT_MAX_SUMMARY_LEN
+        || sv_has_html_or_script(sum_t)
+    {
+        fail .InvalidField
+    }
+    if !is_fulfillment_compatible(draft.vertical, draft.fulfillment_mode) {
+        fail .IncompatibleFulfillment
+    }
+
+    // Creator handle & spoofed system identity defense
+    let creator_t = draft.creator_name.trim()
+    if creator_t.len() < SUBMIT_MIN_CREATOR_LEN || creator_t.len() > SUBMIT_MAX_CREATOR_LEN {
+        fail .InvalidField
+    }
+    if is_reserved_spoof_handle(creator_t) || ascii_lower(creator_t) == "ceo" {
+        fail .SpoofedHandle
+    }
+
+    // Tags: 1..=8 unique lowercase slug tags, zero secrets
+    if draft.tags.is_empty() || draft.tags.len() > SUBMIT_MAX_TAGS {
+        fail .InvalidField
+    }
+    for i in 0..draft.tags.len() {
+        let t = draft.tags[i]
+        if contains_submit_secret_or_local_leak(t) {
+            fail .SecretOrLoopbackDetected
+        }
+        if !sv_is_valid_submit_tag(t) {
+            fail .InvalidField
+        }
+        for j in 0..i {
+            if draft.tags[j] == t {
+                fail .InvalidField
+            }
+        }
+    }
+
+    // 3. CE-SCOPE-20 Scope Gate
+    match draft.visibility {
+        CeScope.Public => {
+            if !draft.org_id.trim().is_empty() {
+                fail .ScopeEscalation
+            }
+        }
+        CeScope.OrgInternal => {
+            if draft.org_id.trim().is_empty() {
+                fail .EmptyOrgId
+            }
+            if !draft.has_org_cap_grant {
+                fail .ScopeEscalation
+            }
+        }
+        CeScope.OwnerPrivate => {
+            if draft.channel is SubmitChannel.WebForm {
+                fail .ScopeEscalation
+            }
+        }
+        CeScope.DeviceLocal => {
+            if draft.channel is SubmitChannel.WebForm {
+                fail .ScopeEscalation
+            }
+        }
+        CeScope.CapabilityGated => {
+            if !draft.has_org_cap_grant && (draft.channel is SubmitChannel.WebForm) {
+                fail .ScopeEscalation
+            }
+        }
+    }
+
+    // 4. URI, RFC 2606, repo_ref, digest, and `/deals/` perk_expiry_utc validation
+    validate_public_submit_url(draft.source_url)?
+    if !is_valid_submit_repo_ref(draft.repo_ref) {
+        fail .InvalidRepoRef
+    }
+    if !draft.claimed_digest_hex.is_empty() && !sv_is_valid_lower_digest64(draft.claimed_digest_hex) {
+        fail .InvalidDigest
+    }
+    if draft.perk_expiry_utc is .Some(exp_str) {
+        let exp_s = parse_perk_expiry_utc_s(exp_str)?
+        if draft.submitted_at_s > 0 && exp_s <= draft.submitted_at_s {
+            fail .ExpiredPerk
+        }
+    }
+
+    // 5. URL normalization, SpeakerProvenance, and deterministic BLAKE3 receipt
+    let norm_url = normalize_submit_url(draft.source_url)
+    let prov = classify_speaker_provenance(draft.contact_channel, draft.source_url)
+    let prov_warn = provenance_review_warning(prov)
+
+    let effective_idem = if draft.idempotency_key.trim().is_empty() {
+        let vcode = vertical_code(draft.vertical)
+        real_money_blake3_hex("$norm_url|$vcode")
+    } else {
+        draft.idempotency_key.trim().clone()
+    }
+
+    let b3_hex = sv_compute_submission_blake3(
+        draft.submission_id,
+        draft.slug,
+        draft.channel,
+        draft.visibility,
+        draft.org_id,
+        draft.vertical,
+        title_t,
+        norm_url,
+        draft.currency,
+        draft.price_minor,
+        prov,
+        draft.perk_expiry_utc,
+        draft.card_required,
+        effective_idem,
+    )
+    let b3_cid = "blake3:$b3_hex"
+    let receipt_id = "sub_${b3_hex[0..12]}"
+
+    // 6. Duplicate URL / Slug / CID collision check
+    let dup_status = DuplicateStatus.Unique
+    let dup_action = DuplicateAction.CreateStaged
+
+    for i in 0..index.existing_cids.len() {
+        if ascii_lower(index.existing_cids[i].trim()) == b3_cid {
+            dup_status = DuplicateStatus.DuplicateCid
+            dup_action = DuplicateAction.RejectCollision
+            break
+        }
+    }
+    if dup_status is DuplicateStatus.Unique {
+        for i in 0..index.existing_slugs.len() {
+            if ascii_lower(index.existing_slugs[i].trim()) == draft.slug {
+                dup_status = DuplicateStatus.DuplicateSlug
+                dup_action = DuplicateAction.RejectCollision
+                break
+            }
+        }
+    }
+    if dup_status is DuplicateStatus.Unique {
+        for i in 0..index.existing_urls.len() {
+            if normalize_submit_url(index.existing_urls[i]) == norm_url {
+                dup_status = DuplicateStatus.DuplicateUrl
+                dup_action = DuplicateAction.MergeOrUpdate
+                break
+            }
+        }
+    }
+
+    // 7. Deterministic integer readiness score (0..=100) + LowSignal directory-noise filter
+    let low_signal = is_low_signal_directory_pitch(draft)
+    let flags: u32 = SCORE_FLAG_SCHEMA_AND_URL
+    let issues: Vec<str> = []
+
+    if draft.live_probe_ok || draft.source_url.starts_with("ce://") {
+        flags = flags | SCORE_FLAG_LIVE_PROBE_OK
+    } else {
+        issues.push("missing_live_probe_200")
+    }
+
+    if !draft.repo_ref.is_empty() || !draft.claimed_digest_hex.is_empty() {
+        flags = flags | SCORE_FLAG_REPO_OR_DIGEST
+    } else {
+        issues.push("missing_repo_or_digest")
+    }
+
+    // Explicit pricing (including free `price_minor == 0` with valid fulfillment terms) earns +15
+    flags = flags | SCORE_FLAG_PRICING_OR_FULFILLMENT
+
+    let has_domain_match = (prov is SpeakerProvenance.VerifiedDomainMatch)
+        || (prov is SpeakerProvenance.RoleInboxSameDomain)
+    if has_domain_match {
+        flags = flags | SCORE_FLAG_DOMAIN_MATCH
+    } else if prov is SpeakerProvenance.FreeMailUnverified {
+        issues.push("provenance_freemail_unverified")
+    } else {
+        issues.push("provenance_company_only_unknown")
+    }
+
+    let score = compute_submission_readiness_score(flags)
+    if low_signal {
+        if score > SUBMIT_LOW_SIGNAL_CAP {
+            score = SUBMIT_LOW_SIGNAL_CAP
+        }
+        issues.push("low_signal_directory_pitch")
+    }
+
+    let next_state = if score >= SUBMIT_READY_THRESHOLD && !low_signal {
+        SubmitState.VerifiedStaged
+    } else {
+        SubmitState.NeedsInfo
+    }
+    let notify_op = !low_signal && (next_state is SubmitState.VerifiedStaged)
+
+    VerificationVerdict {
+        ok: true,
+        state: next_state,
+        readiness_score: score,
+        low_signal: low_signal,
+        notify_operator: notify_op,
+        duplicate_status: dup_status,
+        duplicate_action: dup_action,
+        normalized_url: norm_url,
+        speaker_provenance: prov,
+        provenance_warning: prov_warn,
+        perk_expiry_utc: sv_clone_opt_str(draft.perk_expiry_utc),
+        card_required: draft.card_required,
+        issues: issues,
+        blake3_hex: b3_hex,
+        blake3_cid: b3_cid,
+        receipt_id: receipt_id,
+    }
+}
+
+/// Stages a verified submission into an isolated fail-closed `ApprovalQueueEnvelope` (`submit_stage`).
+/// Rejects duplicate URL, slug, or CID collisions fail-closed; NEVER auto-approves or sends email.
+pub fn stage_submission(
+    draft: SubmissionDraft,
+    index: SubmitCatalogIndex,
+    now_s: u64,
+) -> ApprovalQueueEnvelope fails { SubmitError } {
+    let verdict = verify_submission(draft, index)?
+    match verdict.duplicate_status {
+        DuplicateStatus.DuplicateCid => fail .DuplicateCidCollision,
+        DuplicateStatus.DuplicateSlug => fail .DuplicateSlugCollision,
+        DuplicateStatus.DuplicateUrl => fail .DuplicateUrlCollision,
+        DuplicateStatus.Unique => (),
+    }
+
+    ApprovalQueueEnvelope {
+        receipt_id: verdict.receipt_id,
+        submission_id: draft.submission_id.clone(),
+        slug: draft.slug.clone(),
+        channel: draft.channel,
+        visibility: draft.visibility,
+        org_id: draft.org_id.clone(),
+        vertical: draft.vertical,
+        fulfillment_mode: draft.fulfillment_mode,
+        title: draft.title.trim().clone(),
+        normalized_url: verdict.normalized_url,
+        currency: draft.currency,
+        price_minor: draft.price_minor,
+        state: verdict.state,
+        readiness_score: verdict.readiness_score,
+        low_signal: verdict.low_signal,
+        notify_operator: verdict.notify_operator,
+        speaker_provenance: verdict.speaker_provenance,
+        provenance_warning: verdict.provenance_warning,
+        perk_expiry_utc: verdict.perk_expiry_utc,
+        card_required: verdict.card_required,
+        duplicate_status: verdict.duplicate_status,
+        blake3_hex: verdict.blake3_hex,
+        blake3_cid: verdict.blake3_cid,
+        approve_uri: SUBMIT_APPROVE_URI,
+        required_catalog_lock: PasskeyLockKind.CatalogPublish,
+        requires_pay_lock: draft.enable_paid_escrow && draft.price_minor > 0,
+        welcome_email_lock: PasskeyLockKind.ExternalSend,
+        auto_approved: false,
+        external_send_triggered: false,
+        created_at_s: now_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Returns a redacted public status view (`submit_queue_status`) without exposing private contact info.
+pub fn sanitize_queue_status(env: ApprovalQueueEnvelope) -> SanitizedQueueStatus {
+    SanitizedQueueStatus {
+        receipt_id: env.receipt_id.clone(),
+        submission_id: env.submission_id.clone(),
+        slug: env.slug.clone(),
+        state: env.state,
+        readiness_score: env.readiness_score,
+        speaker_provenance: env.speaker_provenance,
+        provenance_warning: sv_clone_opt_str(env.provenance_warning),
+        blake3_cid: env.blake3_cid.clone(),
+        approve_uri: env.approve_uri.clone(),
+        updated_at_s: env.updated_at_s,
+    }
+}
+
+/// Verifies integrity & fail-closed invariants of a staged `ApprovalQueueEnvelope`.
+pub fn verify_staged_envelope(env: ApprovalQueueEnvelope) -> bool {
+    if !sv_is_valid_lower_digest64(env.blake3_hex) {
+        return false
+    }
+    if env.blake3_cid != "blake3:${env.blake3_hex}" {
+        return false
+    }
+    if env.receipt_id != "sub_${env.blake3_hex[0..12]}" {
+        return false
+    }
+    if env.approve_uri != SUBMIT_APPROVE_URI {
+        return false
+    }
+    if env.auto_approved || env.external_send_triggered {
+        return false
+    }
+    true
+}
+
+/// Passkey-gated live catalog promotion (`submit_promote`).
+/// - Strictly requires `state == VerifiedStaged` and a verified `passkey:CatalogPublish:<16+>` ref.
+/// - If `env.requires_pay_lock` is true, ALSO requires a verified `passkey:Pay:<16+>` ref.
+/// - **Decoupled from `ExternalSend`**: succeeds cleanly even when `email_stop_a7_active == true`,
+///   always emitting `emails_sent == 0` and `external_send_triggered == false`.
+pub fn promote_staged_submission(
+    env: ApprovalQueueEnvelope,
+    catalog_sig_ref: str,
+    pay_sig_ref: Option<str>,
+    email_stop_a7_active: bool,
+    now_s: u64,
+) -> PromotionReceipt fails { SubmitError } {
+    if !verify_staged_envelope(env) {
+        fail .InvalidReceiptDigest
+    }
+    if !(env.state is SubmitState.VerifiedStaged) {
+        fail .InvalidStateTransition
+    }
+    validate_submit_passkey_sig(catalog_sig_ref, PasskeyLockKind.CatalogPublish)?
+
+    let verified_pay: Option<str> = .None
+    if env.requires_pay_lock {
+        let .Some(psig) = pay_sig_ref else {
+            fail .PasskeyRequired { lock: PasskeyLockKind.Pay, approve_uri: SUBMIT_APPROVE_URI }
+        }
+        validate_submit_passkey_sig(psig, PasskeyLockKind.Pay)?
+        verified_pay = .Some(psig.clone())
+    }
+
+    let pay_tag = match verified_pay {
+        .Some(v) => v.clone(),
+        .None => "none",
+    }
+    let a7_tag = if email_stop_a7_active { "a7_active" } else { "a7_inactive" }
+    let promo_seed = "ce.market.submit.promote.v1.1|${env.receipt_id}|${env.slug}|${env.blake3_cid}|$catalog_sig_ref|$pay_tag|$a7_tag|$now_s"
+    let promo_b3 = real_money_blake3_hex(promo_seed)
+
+    PromotionReceipt {
+        receipt_id: env.receipt_id.clone(),
+        submission_id: env.submission_id.clone(),
+        slug: env.slug.clone(),
+        state: SubmitState.ApprovedPromoted,
+        catalog_published: true,
+        emails_sent: 0,
+        external_send_triggered: false,
+        email_stop_a7_respected: true,
+        catalog_sig_ref: catalog_sig_ref.clone(),
+        pay_sig_ref: verified_pay,
+        approve_uri: SUBMIT_APPROVE_URI,
+        submission_cid: env.blake3_cid.clone(),
+        promotion_blake3: promo_b3,
+        promoted_at_s: now_s,
+    }
+}
+
+/// Separate optional welcome-email authorization (`submit_welcome_email`).
+/// Hard-blocked whenever global email send stop `A7` is active, requires an already-promoted
+/// listing, requires `ce-humanize` score `>= 90%`, and requires an explicit hardware
+/// `passkey:ExternalSend:<16+>` signature from `ce://approve`.
+pub fn authorize_submit_welcome_email(
+    promo: PromotionReceipt,
+    external_send_sig_ref: str,
+    email_stop_a7_active: bool,
+    humanize_score_pct: u32,
+    now_s: u64,
+) -> WelcomeEmailReceipt fails { SubmitError } {
+    if email_stop_a7_active {
+        fail .GlobalEmailStopA7Active
+    }
+    if !(promo.state is SubmitState.ApprovedPromoted) || !promo.catalog_published {
+        fail .InvalidStateTransition
+    }
+    validate_submit_passkey_sig(external_send_sig_ref, PasskeyLockKind.ExternalSend)?
+    if humanize_score_pct < SUBMIT_HUMANIZE_MIN_PCT || humanize_score_pct > 100 {
+        fail .HumanizeThresholdNotMet
+    }
+    let email_seed = "ce.market.submit.welcome_email.v1.1|${promo.receipt_id}|${promo.submission_cid}|$external_send_sig_ref|$humanize_score_pct|$now_s"
+    let email_hash = real_money_blake3_hex(email_seed)
+
+    WelcomeEmailReceipt {
+        receipt_id: promo.receipt_id.clone(),
+        submission_id: promo.submission_id.clone(),
+        humanize_score_pct: humanize_score_pct,
+        external_send_sig_ref: external_send_sig_ref.clone(),
+        approve_uri: SUBMIT_APPROVE_URI,
+        email_dispatched_cid: "blake3:$email_hash",
+        sent_at_s: now_s,
+    }
+}
+
+/// Denies a staged submission deterministically (`SubmitState.Rejected`), emitting zero outbound email.
+pub fn deny_staged_submission(
+    env: ApprovalQueueEnvelope,
+    reason: str,
+    now_s: u64,
+) -> ApprovalQueueEnvelope fails { SubmitError } {
+    if reason.trim().is_empty() || has_ctrl_char(reason) {
+        fail .InvalidField
+    }
+    if contains_submit_secret_or_local_leak(reason) {
+        fail .SecretOrLoopbackDetected
+    }
+    if !(env.state is SubmitState.VerifiedStaged) && !(env.state is SubmitState.NeedsInfo) {
+        fail .InvalidStateTransition
+    }
+    ApprovalQueueEnvelope {
+        receipt_id: env.receipt_id.clone(),
+        submission_id: env.submission_id.clone(),
+        slug: env.slug.clone(),
+        channel: env.channel,
+        visibility: env.visibility,
+        org_id: env.org_id.clone(),
+        vertical: env.vertical,
+        fulfillment_mode: env.fulfillment_mode,
+        title: env.title.clone(),
+        normalized_url: env.normalized_url.clone(),
+        currency: env.currency,
+        price_minor: env.price_minor,
+        state: SubmitState.Rejected,
+        readiness_score: env.readiness_score,
+        low_signal: env.low_signal,
+        notify_operator: false,
+        speaker_provenance: env.speaker_provenance,
+        provenance_warning: sv_clone_opt_str(env.provenance_warning),
+        perk_expiry_utc: sv_clone_opt_str(env.perk_expiry_utc),
+        card_required: env.card_required,
+        duplicate_status: env.duplicate_status,
+        blake3_hex: env.blake3_hex.clone(),
+        blake3_cid: env.blake3_cid.clone(),
+        approve_uri: env.approve_uri.clone(),
+        required_catalog_lock: env.required_catalog_lock,
+        requires_pay_lock: env.requires_pay_lock,
+        welcome_email_lock: env.welcome_email_lock,
+        auto_approved: false,
+        external_send_triggered: false,
+        created_at_s: env.created_at_s,
+        updated_at_s: now_s,
+    }
+}
+
+/// Maps `SubmitError` to a stable non-zero FFI status code (`1..=20`).
+pub fn submit_error_code(err: SubmitError) -> u32 {
+    match err {
+        SubmitError.InvalidField => 1,
+        SubmitError.SecretOrLoopbackDetected => 2,
+        SubmitError.EmptyOrgId => 3,
+        SubmitError.ScopeEscalation => 4,
+        SubmitError.SpoofedHandle => 5,
+        SubmitError.InvalidUri => 6,
+        SubmitError.ReservedRfc2606Domain => 7,
+        SubmitError.InvalidRepoRef => 8,
+        SubmitError.InvalidDigest => 9,
+        SubmitError.InvalidPerkExpiry => 10,
+        SubmitError.ExpiredPerk => 11,
+        SubmitError.IncompatibleFulfillment => 12,
+        SubmitError.DuplicateUrlCollision => 13,
+        SubmitError.DuplicateSlugCollision => 14,
+        SubmitError.DuplicateCidCollision => 15,
+        SubmitError.InvalidStateTransition => 16,
+        SubmitError.PasskeyRequired { .. } => 17,
+        SubmitError.GlobalEmailStopA7Active => 18,
+        SubmitError.HumanizeThresholdNotMet => 19,
+        SubmitError.InvalidReceiptDigest => 20,
+    }
+}

@@ -177,3 +177,60 @@ pub fn cmc_rfq_bid_admissible(
     let res = try evaluate_agent_rfq_bid(env, bid)
     if res.is_ok() { 1u8 } else { 0u8 }
 }
+
+/// Verifies a JSON-encoded `SubmissionDraft` against the v1.1 `/submit/` read-only auto-verifier.
+/// Fail-closed: returns `0` iff valid UTF-8, valid JSON, zero secret/loopback/RFC-2606 hits,
+/// and readiness reaches `SubmitState.VerifiedStaged`; returns nonzero status code otherwise.
+@export("cmc_verify_submission_json")
+pub fn cmc_verify_submission_json(payload: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => return 100
+    }
+    let draft = std.json.decode<SubmissionDraft>(s) catch {
+        std.json.Bad { .. } => return 101
+    }
+    let empty_index = SubmitCatalogIndex {
+        existing_urls: [],
+        existing_slugs: [],
+        existing_cids: [],
+    }
+    let res = try verify_submission(draft, empty_index)
+    match res {
+        .Ok(verdict) => {
+            if verdict.state is SubmitState.VerifiedStaged { 0 } else { 21 }
+        }
+        .Err(e) => submit_error_code(e),
+    }
+}
+
+/// Returns `1` iff `url` is valid UTF-8 and passes `validate_public_submit_url` (canonical
+/// public `https://` non-IP non-RFC2606 URL or valid `ce://` URI); `0` otherwise.
+@export("cmc_validate_public_submit_url")
+pub fn cmc_validate_public_submit_url(url: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(url) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    if is_valid_public_submit_url(s) { 1u8 } else { 0u8 }
+}
+
+/// Returns `1` iff `state == SUBMIT_STATE_VERIFIED_STAGED` (1) and `owner_sig_ref` is a valid
+/// UTF-8 hardware passkey signature for `CatalogPublish` (`passkey:CatalogPublish:<16+ chars>`);
+/// `0` otherwise (`PasskeyRequired`).
+@export("cmc_promote_staged_submission")
+pub fn cmc_promote_staged_submission(state: u8, owner_sig_ref: [u8]) -> u8 {
+    if state != SUBMIT_STATE_VERIFIED_STAGED {
+        return 0u8
+    }
+    let s = std.text.from_utf8_slice(owner_sig_ref) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    let res = try validate_submit_passkey_sig(s, PasskeyLockKind.CatalogPublish)
+    if res.is_ok() { 1u8 } else { 0u8 }
+}
+
+/// Deterministic integer `0..=100` submission readiness score from bit flags (`0..=31`).
+/// Fail-closed: returns `std.u32.MAX` if any unknown flag bits are set.
+@export("cmc_submission_readiness_score")
+pub fn cmc_submission_readiness_score(flags: u32) -> u32 {
+    compute_submission_readiness_score(flags)
+}

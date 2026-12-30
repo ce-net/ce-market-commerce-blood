@@ -2,6 +2,29 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.7.1] - 2026-12-30
+
+### Added — Pure Blood `0.0.26` `/submit/` Read-Only Auto-Verifier & Passkey-Gated Staging Queue (Spec v1.1)
+- **`src/submit_verifier.blood`**:
+  - Implemented deterministic, zero-float, zero-host-IO (`caps: []`) `/submit/` verification (`verify_submission`), isolated staging (`stage_submission`), redacted status projection (`sanitize_queue_status`), envelope integrity check (`verify_staged_envelope`), decoupled catalog promotion (`promote_staged_submission`), separate welcome-email authorization (`authorize_submit_welcome_email`), and deterministic rejection tombstones (`deny_staged_submission`).
+  - **All 4 `foreman-business-live` Spec v1.1 fixes**:
+    1. **RFC 2606 Hard Rejection**: Hard-rejects `example.com`, `example.net`, `example.org`, `*.example`, `*.test`, `*.invalid`, `*.localhost` (`SubmitError.ReservedRfc2606Domain`).
+    2. **`SpeakerProvenance` Classification**: Deterministic `VerifiedDomainMatch`, `RoleInboxSameDomain`, `FreeMailUnverified` (e.g. `Switchfrog`), and `CompanyOnlyUnknown` (e.g. `CIDE`/`Pangolinfo`) classification with operator review warnings surfaced on `ce://approve`.
+    3. **`/deals/` Founder-Perk Metadata & Free-Tool Support**: Validates `perk_expiry_utc` (strict UTC `YYYY-MM-DD` / RFC3339 parser rejecting malformed & expired perks fail-closed), records `card_required: Option<bool>`, and explicitly permits `price_minor == 0` for free tools (`Useful Goods Co`) and RFQ-only factories (`INTEC Busan`).
+    4. **Decoupled `CatalogPublish` vs. `ExternalSend` (Global Email Stop `A7`-Safe)**: `promote_staged_submission` unlocks live catalog publishing with hardware `passkey:CatalogPublish:<16+>` (plus `passkey:Pay:<16+>` when paid escrow is enabled) while emitting `emails_sent == 0` even when stop `A7` is active; `authorize_submit_welcome_email` is a separate gate that hard-blocks under `A7` (`GlobalEmailStopA7Active`), enforces `passkey:ExternalSend:<16+>`, and requires `ce-humanize >= 90%`.
+  - **10-Family Secret/PII & Loopback/SSRF/Local-Path Scanner**: Fail-closed across all text fields for OpenAI/Stripe/GitHub/AWS/GCP/Slack/PEM/JWT/DB-URI/SSN leaks plus `127.0.0.1`, `localhost`, `169.254.*`, RFC1918 private IPs, `[::1]`, `file://`, `/Users/`, `/home/`.
+  - **CE-SCOPE-20 Isolation, Schema/Fulfillment Bounds & Collision Guard**: Enforces `EmptyOrgId` / `ScopeEscalation`, blocks spoofed system handles (`admin`, `ceo`, `system`, `ce-net`), rejects `<script>` XSS and incompatible vertical/fulfillment combinations, normalizes URLs (stripping `www.`, `:443`, fragments, UTM params) to block duplicate URL/slug/CID collisions, and isolates `LowSignal` directory-blast spam (`submi.io`, score `< 40`, `notify_operator = false`).
+  - **Deterministic BLAKE3 Receipts & `ApprovalQueueEnvelope`**: Content-addressed `blake3:<64-hex>` CIDs and `sub_<12-hex>` receipt IDs; never auto-approves untrusted submissions (`auto_approved == false`, `external_send_triggered == false`, `approve_uri == "ce://approve"`).
+- **`src/ffi.blood` & `bindings/ce_market_commerce.rs`**:
+  - Added 4 Spec §3.3 fail-closed C-ABI exports (`cmc_verify_submission_json`, `cmc_validate_public_submit_url`, `cmc_promote_staged_submission`, `cmc_submission_readiness_score`) and matching safe Rust wrappers.
+- **`src/submit_verifier_tests.blood`**:
+  - Added 6 comprehensive unit & adversarial VM test suites (48/48 total VM tests passing with 0 `blood lint` findings; 42 prior + 6 new) covering all 9 real inbound lead archetypes, 10-family secret/PII & loopback/local-path rejections, RFC 2606 denials, CE-SCOPE-20/spoofing/expiry checks, URL/slug/CID collision & `LowSignal` isolation, decoupled `CatalogPublish` under `A7` vs `ExternalSend` locks, and FFI parity.
+- **`package.blood` & `src/lib.blood`**: Bumped canonical version to `0.7.1`.
+
+### Rollback Target
+- Previous verified tag/commit: `v0.7.0` (`f5ff865`)
+- Exact rollback command: `git checkout v0.7.0` (verified 42/42 VM tests passing on `foreman-ops-1`)
+
 ## [0.7.0] - 2026-12-30
 
 ### Fixed & Added — Cross-Cell `@pub16` DID-Suffixed `ce://` URIs & `/api/compute/offers` Alias (Blood `0.0.26`)
