@@ -1,0 +1,59 @@
+namespace ce_market_commerce
+
+// Top-level protocol metadata and capability manifest for `ce_market_commerce` v0.4.0.
+// All modules in `src/` share `namespace ce_market_commerce`:
+// - `money.blood`        : Checked integer minor-unit USD/KES/EUR math & bps fee split
+// - `listing.blood`      : Core listing invariants & strict `ce://` URI validation
+// - `escrow.blood`       : Fail-closed escrow state machine with owner-signature lock
+// - `search.blood`       : Case-insensitive listing search & currency filtering
+// - `compute_earn.blood` : Idle compute/GPU auto-earning matcher & hourly quoting
+// - `verticals.blood`    : 12 universal sellable verticals, fulfillment modes & SLA metadata
+// - `accounts.blood`     : Verified human & AI agent accounts, Ed25519, GitHub & `ce://git`
+// - `trust.blood`        : Web-of-Trust peer vouches, verified reviews & 0..=1000 trust score
+// - `threads.blood`      : Social threads, RFQs, bounties, bids, tombstones & secret scrubber
+// - `supply_chain.blood` : 6-stage logistics tracker, stack bundles, 3-of-5 arbitration & agent RFQ staging
+// - `ffi.blood`          : Fail-closed C-ABI `cmc_*` exports
+
+pub const PROTOCOL_VERSION: str = "0.4.0"
+pub const SOCIAL_COMMERCE_FEATURE_COUNT: u32 = 14
+
+/// Capability descriptor enumerating the 14 fail-closed social-commerce protocol features.
+@derive(Copy, Eq, std.Json)
+pub struct SocialCommerceProtocol {
+    pub feature_count: u32,
+    pub universal_verticals: bool,
+    pub verified_accounts: bool,
+    pub github_and_ce_git_binding: bool,
+    pub web_of_trust_scoring: bool,
+    pub peer_vouch_defenses: bool,
+    pub verified_buyer_reviews: bool,
+    pub social_threads_and_tombstones: bool,
+    pub secret_and_loopback_scrubber: bool,
+    pub open_rfqs_and_bounties: bool,
+    pub competitive_bid_matching: bool,
+    pub logistics_six_stage_tracker: bool,
+    pub stack_bundle_referral_splits: bool,
+    pub arbitration_three_of_five_quorum: bool,
+    pub agent_rfq_passkey_safe_staging: bool,
+}
+
+/// Returns the active v0.4.0 Social-Commerce protocol manifest.
+pub fn social_commerce_protocol() -> SocialCommerceProtocol {
+    SocialCommerceProtocol {
+        feature_count: SOCIAL_COMMERCE_FEATURE_COUNT,
+        universal_verticals: true,
+        verified_accounts: true,
+        github_and_ce_git_binding: true,
+        web_of_trust_scoring: true,
+        peer_vouch_defenses: true,
+        verified_buyer_reviews: true,
+        social_threads_and_tombstones: true,
+        secret_and_loopback_scrubber: true,
+        open_rfqs_and_bounties: true,
+        competitive_bid_matching: true,
+        logistics_six_stage_tracker: true,
+        stack_bundle_referral_splits: true,
+        arbitration_three_of_five_quorum: true,
+        agent_rfq_passkey_safe_staging: true,
+    }
+}

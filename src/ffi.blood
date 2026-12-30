@@ -22,3 +22,156 @@ pub fn cmc_is_valid_ce_uri(uri: [u8]) -> u8 {
     }
     if is_valid_ce_uri(s) { 1u8 } else { 0u8 }
 }
+
+/// Computes deterministic integer trust score (`0..=1000`).
+/// Fail-closed: returns `std.u32.MAX` if any input is out of range.
+@export("cmc_trust_score")
+pub fn cmc_trust_score(
+    completed_escrows: u32,
+    verified_vouches: u32,
+    high_trust_vouches: u32,
+    verified_reviews_count: u32,
+    avg_rating_x100: u32,
+    sla_uptime_bps: u32,
+    disputes_lost: u32,
+    disputes_open: u32,
+    account_verified: u8,
+) -> u32 {
+    let input = TrustProfileInput {
+        completed_escrows: completed_escrows,
+        verified_vouches: verified_vouches,
+        high_trust_vouches: high_trust_vouches,
+        verified_reviews_count: verified_reviews_count,
+        avg_rating_x100: avg_rating_x100,
+        sla_uptime_bps: sla_uptime_bps,
+        disputes_lost: disputes_lost,
+        disputes_open: disputes_open,
+        account_verified: account_verified != 0u8,
+    }
+    let .Ok(score) = try compute_trust_score(input) else {
+        return std.u32.MAX
+    }
+    score
+}
+
+/// Returns `1` iff `(voucher, subject, voucher_trust_score, weight_bps)` passes fail-closed
+/// vouch validation (including case/whitespace-normalized self-vouch defense); `0` otherwise.
+@export("cmc_verify_vouch")
+pub fn cmc_verify_vouch(
+    voucher: [u8],
+    subject: [u8],
+    voucher_trust_score: u32,
+    weight_bps: u32,
+) -> u8 {
+    let v_str = std.text.from_utf8_slice(voucher) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    let s_str = std.text.from_utf8_slice(subject) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    let vouch = Vouch {
+        vouch_id: "ffi-vouch",
+        voucher_id: v_str,
+        subject_id: s_str,
+        voucher_trust_score: voucher_trust_score,
+        weight_bps: weight_bps,
+        reason: "ffi-attestation",
+        created_at_s: 0,
+    }
+    let empty: Vec<Vouch> = []
+    let res = try validate_vouch(vouch, empty)
+    if res.is_ok() { 1u8 } else { 0u8 }
+}
+
+/// Computes the exact affiliate/referral fee in minor units when `platform_bps + referral_bps <= 10000`.
+/// Fail-closed: returns `std.u64.MAX` on invalid bps or overflow.
+@export("cmc_referral_split_minor")
+pub fn cmc_referral_split_minor(
+    gross_minor: u64,
+    platform_bps: u64,
+    referral_bps: u64,
+) -> u64 {
+    let .Ok(split) = try compute_referral_split(gross_minor, platform_bps, referral_bps) else {
+        return std.u64.MAX
+    }
+    split.referral_fee_minor
+}
+
+/// Computes the exact seller payout in minor units after both platform and referral splits
+/// such that `platform + referral + seller == gross_minor`.
+/// Fail-closed: returns `std.u64.MAX` on invalid bps or overflow.
+@export("cmc_bundle_seller_payout_minor")
+pub fn cmc_bundle_seller_payout_minor(
+    gross_minor: u64,
+    platform_bps: u64,
+    referral_bps: u64,
+) -> u64 {
+    let .Ok(split) = try compute_referral_split(gross_minor, platform_bps, referral_bps) else {
+        return std.u64.MAX
+    }
+    split.seller_payout_minor
+}
+
+/// Returns `1` iff `handle` is valid UTF-8 and passes strict `is_valid_github_handle`; `0` otherwise.
+@export("cmc_validate_github_handle")
+pub fn cmc_validate_github_handle(handle: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(handle) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    if is_valid_github_handle(s) { 1u8 } else { 0u8 }
+}
+
+/// Returns `1` iff `uri` is valid UTF-8 and passes strict `is_valid_ce_git_uri`; `0` otherwise.
+@export("cmc_validate_ce_git_uri")
+pub fn cmc_validate_ce_git_uri(uri: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(uri) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    if is_valid_ce_git_uri(s) { 1u8 } else { 0u8 }
+}
+
+/// Returns `1` if `text` is invalid UTF-8 (fail-closed) OR contains a leaked secret / loopback URL;
+/// `0` iff valid UTF-8 and clean.
+@export("cmc_contains_secret_or_loopback")
+pub fn cmc_contains_secret_or_loopback(text: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(text) catch {
+        std.Malformed { .. } => return 1u8
+    }
+    if contains_secret_or_loopback(s) { 1u8 } else { 0u8 }
+}
+
+/// Returns `1` iff an autonomous agent RFQ bid satisfies all budget, unit-price, trust-score,
+/// and passkey-safety invariants (`auto_stage_only == 1`, `requires_external_send == 0`); `0` otherwise.
+@export("cmc_rfq_bid_admissible")
+pub fn cmc_rfq_bid_admissible(
+    unit_price_minor: u64,
+    required_qty: u64,
+    max_unit_price_minor: u64,
+    budget_ceiling_minor: u64,
+    seller_trust: u32,
+    min_seller_trust: u32,
+    auto_stage_only: u8,
+    requires_external_send: u8,
+) -> u8 {
+    let env = AgentNegotiationEnvelope {
+        agent_id: "ffi-agent",
+        buyer_id: "ffi-buyer",
+        budget_ceiling_minor: budget_ceiling_minor,
+        max_unit_price_minor: max_unit_price_minor,
+        required_qty: required_qty,
+        currency: Currency.Usd,
+        min_seller_trust: min_seller_trust,
+        auto_stage_only: auto_stage_only != 0u8,
+    }
+    let bid = AgentBidCandidate {
+        bid_id: "ffi-bid",
+        seller_id: "ffi-seller",
+        unit_price_minor: unit_price_minor,
+        qty: required_qty,
+        currency: Currency.Usd,
+        seller_trust_score: seller_trust,
+        requires_external_send: requires_external_send != 0u8,
+    }
+    let res = try evaluate_agent_rfq_bid(env, bid)
+    if res.is_ok() { 1u8 } else { 0u8 }
+}

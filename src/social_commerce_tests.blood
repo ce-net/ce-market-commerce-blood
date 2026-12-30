@@ -1,0 +1,913 @@
+namespace ce_market_commerce
+
+// === v0.4.0 Social-Commerce Protocol & 14-Feature Core Unit + Adversarial Tests ===
+
+priv fn valid_ed25519_a() -> str {
+    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+}
+
+priv fn valid_ed25519_b() -> str {
+    "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
+}
+
+priv fn valid_digest_hex() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn sample_account(id: str, handle: str, pubkey: str, kind: AccountKind) -> MarketAccount {
+    MarketAccount {
+        account_id: id.clone(),
+        handle: handle.clone(),
+        display_name: "Verified Actor",
+        kind: kind,
+        ed25519_pubkey_hex: pubkey.clone(),
+        scope: CeScope.Public,
+        github: .None,
+        ce_git: .None,
+        followers_count: 0,
+        following_count: 0,
+        verified: true,
+        created_at_s: 1798500000,
+    }
+}
+
+test "v0.4.0 protocol manifest advertises all 14 social-commerce features" {
+    assert PROTOCOL_VERSION == "0.4.0"
+    let p = social_commerce_protocol()
+    assert p.feature_count == 14
+    assert p.universal_verticals
+    assert p.verified_accounts
+    assert p.github_and_ce_git_binding
+    assert p.web_of_trust_scoring
+    assert p.peer_vouch_defenses
+    assert p.verified_buyer_reviews
+    assert p.social_threads_and_tombstones
+    assert p.secret_and_loopback_scrubber
+    assert p.open_rfqs_and_bounties
+    assert p.competitive_bid_matching
+    assert p.logistics_six_stage_tracker
+    assert p.stack_bundle_referral_splits
+    assert p.arbitration_three_of_five_quorum
+    assert p.agent_rfq_passkey_safe_staging
+
+    let dec = std.json.decode<SocialCommerceProtocol>(std.json.encode(p))?
+    assert dec == p
+}
+
+test "verticals cover all 12 sellable categories, bridge ListingKind, and validate SLAs fail-closed" {
+    let all_verticals: [MarketVertical; 12] = [
+        MarketVertical.Software,
+        MarketVertical.Game,
+        MarketVertical.AISystem,
+        MarketVertical.Compute,
+        MarketVertical.Service,
+        MarketVertical.Factory,
+        MarketVertical.Logistics,
+        MarketVertical.Hardware,
+        MarketVertical.Data,
+        MarketVertical.Governance,
+        MarketVertical.PhysicalGood,
+        MarketVertical.Bundle,
+    ]
+    for i in 0..all_verticals.len() {
+        let v = all_verticals[i]
+        let def_mode = default_fulfillment_for(v)
+        assert is_fulfillment_compatible(v, def_mode)
+        let code = vertical_code(v)
+        assert vertical_from_code(code) == .Some(v)
+    }
+    assert vertical_from_code(12u8).is_none()
+    assert vertical_from_code(255u8).is_none()
+
+    assert bridge_to_listing_kind(MarketVertical.Game) == ListingKind.Capability
+    assert bridge_to_listing_kind(MarketVertical.Factory) == ListingKind.Hardware
+    assert bridge_to_listing_kind(MarketVertical.Logistics) == ListingKind.Service
+    assert bridge_to_listing_kind(MarketVertical.Compute) == ListingKind.Compute
+    assert bridge_from_listing_kind(ListingKind.Capability) == MarketVertical.Software
+    assert bridge_from_listing_kind(ListingKind.Hardware) == MarketVertical.Hardware
+
+    // Valid factory vertical listing with ce://git repo binding
+    let factory_vl = VerticalListing {
+        listing: Listing {
+            id: "mfg-cnc-001",
+            title: "Shenzhen 5-Axis CNC Aluminum Enclosure Batch",
+            seller_id: "factory-sz-01",
+            kind: ListingKind.Hardware,
+            capability_uri: "",
+            price_minor: 480000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        vertical: MarketVertical.Factory,
+        fulfillment: FulfillmentMode.MilestoneFactory,
+        sla: SlaMetadata {
+            uptime_target_bps: 9950,
+            max_response_minutes: 60,
+            max_delivery_hours: 240,
+            escrow_hold_hours: 72,
+            dispute_window_hours: 168,
+        },
+        repo_uri: "ce://git/ce-hardware/enclosure-v2",
+        tags: ["cnc", "aluminum", "shenzhen"],
+    }
+    validate_vertical_listing(factory_vl)?
+    let dec = std.json.decode<VerticalListing>(std.json.encode(factory_vl))?
+    assert dec == factory_vl
+
+    // Reject incompatible fulfillment (Factory cannot use InstantCapability)
+    let bad_mode = VerticalListing {
+        listing: Listing {
+            id: "mfg-bad",
+            title: "CNC Batch",
+            seller_id: "factory-sz-01",
+            kind: ListingKind.Hardware,
+            capability_uri: "",
+            price_minor: 10000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        vertical: MarketVertical.Factory,
+        fulfillment: FulfillmentMode.InstantCapability,
+        sla: factory_vl.sla,
+        repo_uri: "",
+        tags: [],
+    }
+    assert (try validate_vertical_listing(bad_mode)) == .Err(VerticalError.IncompatibleFulfillment)
+
+    // Reject SLA with uptime > 10000 bps or missing delivery window for TrackedShipment
+    let bad_sla_uptime = SlaMetadata {
+        uptime_target_bps: 10001,
+        max_response_minutes: 15,
+        max_delivery_hours: 48,
+        escrow_hold_hours: 24,
+        dispute_window_hours: 72,
+    }
+    assert (try validate_sla(bad_sla_uptime, FulfillmentMode.TrackedShipment)) == .Err(VerticalError.InvalidSlaUptimeBps)
+
+    let bad_sla_delivery = SlaMetadata {
+        uptime_target_bps: 9900,
+        max_response_minutes: 15,
+        max_delivery_hours: 0,
+        escrow_hold_hours: 24,
+        dispute_window_hours: 72,
+    }
+    assert (try validate_sla(bad_sla_delivery, FulfillmentMode.TrackedShipment)) == .Err(VerticalError.MissingDeliveryWindow)
+
+    // Reject bad repo_uri (plain https URL is not a GitHub slug or ce://git URI)
+    let bad_repo = VerticalListing {
+        listing: Listing {
+            id: "sw-001",
+            title: "Agent SDK",
+            seller_id: "dev-alice",
+            kind: ListingKind.Capability,
+            capability_uri: "ce://market/caps/sdk",
+            price_minor: 5000,
+            currency: Currency.Usd,
+            active: true,
+        },
+        vertical: MarketVertical.Software,
+        fulfillment: FulfillmentMode.InstantCapability,
+        sla: SlaMetadata {
+            uptime_target_bps: 9990,
+            max_response_minutes: 30,
+            max_delivery_hours: 0,
+            escrow_hold_hours: 24,
+            dispute_window_hours: 72,
+        },
+        repo_uri: "https://github.com/evil/url-not-slug",
+        tags: ["sdk"],
+    }
+    assert (try validate_vertical_listing(bad_repo)) == .Err(VerticalError.InvalidRepoUri)
+}
+
+test "accounts validate human/bot identities, Ed25519 keys, GitHub & ce://git bindings, and block spoofing & self-follow" {
+    let acc = MarketAccount {
+        account_id: "acct-leif-01",
+        handle: "leif_builder",
+        display_name: "Leif Builder",
+        kind: AccountKind.Human,
+        ed25519_pubkey_hex: valid_ed25519_a(),
+        scope: CeScope.OrgInternal,
+        github: .Some(GitHubBinding {
+            github_handle: "ce-net-builder",
+            github_repo: "ce-net-builder/ce-market-commerce-blood",
+            attestation_digest_hex: valid_digest_hex(),
+        }),
+        ce_git: .Some(CeGitBinding {
+            repo_uri: "ce://git/ce-net/ce-market-commerce-blood",
+            commit_sha_hex: "8a735370123456789abcdef0123456789abcdef0",
+            signed_tag: "v0.4.0",
+        }),
+        followers_count: 10,
+        following_count: 5,
+        verified: true,
+        created_at_s: 1798500000,
+    }
+    validate_account(acc)?
+    let acc_dec = std.json.decode<MarketAccount>(std.json.encode(acc))?
+    assert acc_dec == acc
+
+    // All-zero Ed25519 key rejected
+    let zero_key = sample_account(
+        "acct-z",
+        "zero_key",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        AccountKind.AutonomousBot,
+    )
+    assert (try validate_account(zero_key)) == .Err(AccountError.InvalidEd25519Pubkey)
+
+    // Spoofed system handles rejected case-insensitively
+    let spoof_admin = sample_account("acct-s1", "Admin", valid_ed25519_a(), AccountKind.Human)
+    assert (try validate_account(spoof_admin)) == .Err(AccountError.SpoofedHandle)
+    let spoof_cenet = sample_account("acct-s2", "CE-NET", valid_ed25519_a(), AccountKind.Organization)
+    assert (try validate_account(spoof_cenet)) == .Err(AccountError.SpoofedHandle)
+
+    // Invalid GitHub handles rejected fail-closed
+    assert is_valid_github_handle("alice-42")
+    assert !is_valid_github_handle("")
+    assert !is_valid_github_handle("-leading")
+    assert !is_valid_github_handle("trailing-")
+    assert !is_valid_github_handle("double--dash")
+    assert !is_valid_github_handle("has space")
+    assert !is_valid_github_handle("has_underscore")
+    assert !is_valid_github_handle("bad\nchar")
+
+    // Invalid ce://git URIs rejected fail-closed
+    assert is_valid_ce_git_uri("ce://git/org/repo")
+    assert !is_valid_ce_git_uri("ce://git/")
+    assert !is_valid_ce_git_uri("ce://git/../escape")
+    assert !is_valid_ce_git_uri("https://git.ce-net.com/org/repo")
+    assert !is_valid_ce_git_uri("ce://market/not-git")
+
+    // Follow & unfollow happy path + self-follow defenses (same id, handle, or pubkey)
+    let bot_a = sample_account("bot-alpha", "alpha_bot", valid_ed25519_a(), AccountKind.AutonomousBot)
+    let factory_b = sample_account("fac-beta", "beta_factory", valid_ed25519_b(), AccountKind.Factory)
+    let followed = follow_account(bot_a, factory_b)?
+    assert followed.follower.following_count == 1
+    assert followed.target.followers_count == 1
+
+    let unfollowed = unfollow_account(followed.follower, followed.target)?
+    assert unfollowed.follower.following_count == 0
+    assert unfollowed.target.followers_count == 0
+    assert (try unfollow_account(unfollowed.follower, unfollowed.target)) == .Err(AccountError.CounterUnderflow)
+
+    // Self-follow blocked even with case/whitespace obfuscation or identical pubkey
+    let bot_a_obf = sample_account("  BOT-ALPHA ", "other_handle", valid_ed25519_b(), AccountKind.AutonomousBot)
+    assert (try follow_account(bot_a, bot_a_obf)) == .Err(AccountError.SelfFollowNotAllowed)
+    let same_key_alt = sample_account("bot-gamma", "gamma_bot", valid_ed25519_a(), AccountKind.AutonomousBot)
+    assert (try follow_account(bot_a, same_key_alt)) == .Err(AccountError.SelfFollowNotAllowed)
+}
+
+test "web-of-trust enforces self-vouch, self-review, duplicate defenses and deterministic 0..=1000 score" {
+    let v1 = Vouch {
+        vouch_id: "v-001",
+        voucher_id: "peer-alice",
+        subject_id: "seller-bob",
+        voucher_trust_score: 820,
+        weight_bps: 8000,
+        reason: "Delivered 5 flawless PCB runs on schedule",
+        created_at_s: 1798500100,
+    }
+    let empty_v: Vec<Vouch> = []
+    validate_vouch(v1, empty_v)?
+
+    // Case/whitespace obfuscated self-vouch rejected
+    let self_v = Vouch {
+        vouch_id: "v-self",
+        voucher_id: "  SELLER-BOB ",
+        subject_id: "seller-bob",
+        voucher_trust_score: 900,
+        weight_bps: 5000,
+        reason: "Trust me",
+        created_at_s: 1798500101,
+    }
+    assert (try validate_vouch(self_v, empty_v)) == .Err(TrustError.SelfVouchNotAllowed)
+
+    // Duplicate vouch with different casing rejected
+    let dup_v = Vouch {
+        vouch_id: "v-dup",
+        voucher_id: "PEER-ALICE",
+        subject_id: "  seller-bob ",
+        voucher_trust_score: 820,
+        weight_bps: 5000,
+        reason: "Second vouch attempt",
+        created_at_s: 1798500102,
+    }
+    let existing_v: [Vouch; 1] = [v1]
+    assert (try validate_vouch(dup_v, existing_v)) == .Err(TrustError.DuplicateVouchNotAllowed)
+
+    // Verified buyer review validation + self-review / unverified / duplicate defenses
+    let r1 = ReviewAttestation {
+        review_id: "rev-001",
+        order_id: "ord-100",
+        reviewer_id: "buyer-carol",
+        subject_id: "seller-bob",
+        rating_stars: 5,
+        verified_buyer: true,
+        created_at_s: 1798500200,
+    }
+    let empty_r: Vec<ReviewAttestation> = []
+    validate_review_attestation(r1, empty_r)?
+
+    let self_r = ReviewAttestation {
+        review_id: "rev-self",
+        order_id: "ord-101",
+        reviewer_id: "  SELLER-BOB",
+        subject_id: "seller-bob",
+        rating_stars: 5,
+        verified_buyer: true,
+        created_at_s: 1798500201,
+    }
+    assert (try validate_review_attestation(self_r, empty_r)) == .Err(TrustError.SelfReviewNotAllowed)
+
+    let unverified_r = ReviewAttestation {
+        review_id: "rev-unv",
+        order_id: "ord-102",
+        reviewer_id: "random-user",
+        subject_id: "seller-bob",
+        rating_stars: 5,
+        verified_buyer: false,
+        created_at_s: 1798500202,
+    }
+    assert (try validate_review_attestation(unverified_r, empty_r)) == .Err(TrustError.UnverifiedReviewNotAllowed)
+
+    let existing_r: [ReviewAttestation; 1] = [r1]
+    let dup_r = ReviewAttestation {
+        review_id: "rev-dup",
+        order_id: "ORD-100",
+        reviewer_id: " BUYER-CAROL ",
+        subject_id: "seller-bob",
+        rating_stars: 5,
+        verified_buyer: true,
+        created_at_s: 1798500203,
+    }
+    assert (try validate_review_attestation(dup_r, existing_r)) == .Err(TrustError.DuplicateReviewNotAllowed)
+
+    // Deterministic trust score: elite verified profile caps cleanly at 1000
+    let elite = compute_trust_score(TrustProfileInput {
+        completed_escrows: 40,
+        verified_vouches: 12,
+        high_trust_vouches: 8,
+        verified_reviews_count: 10,
+        avg_rating_x100: 500,
+        sla_uptime_bps: 10000,
+        disputes_lost: 0,
+        disputes_open: 0,
+        account_verified: true,
+    })?
+    assert elite == 1000
+
+    // Dispute penalty strictly reduces score and floors at 0
+    let penalized = compute_trust_score(TrustProfileInput {
+        completed_escrows: 2,
+        verified_vouches: 0,
+        high_trust_vouches: 0,
+        verified_reviews_count: 0,
+        avg_rating_x100: 0,
+        sla_uptime_bps: 9000,
+        disputes_lost: 5,
+        disputes_open: 2,
+        account_verified: false,
+    })?
+    assert penalized == 0
+
+    // Record-level trust aggregation deduplicates attackers and ignores self-vouches/unverified reviews
+    let mixed_vouches: [Vouch; 3] = [
+        Vouch {
+            vouch_id: "v-1",
+            voucher_id: "peer-1",
+            subject_id: "seller-bob",
+            voucher_trust_score: 800,
+            weight_bps: 5000,
+            reason: "solid",
+            created_at_s: 10,
+        },
+        Vouch {
+            vouch_id: "v-dup-case",
+            voucher_id: " PEER-1 ",
+            subject_id: "SELLER-BOB",
+            voucher_trust_score: 800,
+            weight_bps: 5000,
+            reason: "duplicate attempt",
+            created_at_s: 11,
+        },
+        Vouch {
+            vouch_id: "v-self",
+            voucher_id: "SELLER-BOB",
+            subject_id: "seller-bob",
+            voucher_trust_score: 999,
+            weight_bps: 10000,
+            reason: "self-vouch",
+            created_at_s: 12,
+        },
+    ]
+    let mixed_reviews: [ReviewAttestation; 2] = [
+        ReviewAttestation {
+            review_id: "r-1",
+            order_id: "ord-1",
+            reviewer_id: "buyer-1",
+            subject_id: "seller-bob",
+            rating_stars: 5,
+            verified_buyer: true,
+            created_at_s: 20,
+        },
+        ReviewAttestation {
+            review_id: "r-fake",
+            order_id: "ord-2",
+            reviewer_id: "seller-bob",
+            subject_id: "seller-bob",
+            rating_stars: 5,
+            verified_buyer: true,
+            created_at_s: 21,
+        },
+    ]
+    let agg_score = compute_trust_score_from_records(
+        "seller-bob",
+        4,
+        9800,
+        0,
+        0,
+        true,
+        mixed_vouches,
+        mixed_reviews,
+    )?
+    // Base(150) + Escrows(4*15=60) + Vouch(1*12 + 1*18 = 30) + Review(500*250/500 * 1/5 = 50) + SLA(9800*150/10000 = 147) = 437
+    assert agg_score == 437
+}
+
+test "threads enforce secret/loopback scrubbing, moderation tombstones, and competitive RFQ bid selection" {
+    // Secret & loopback leak detection without false positives on normal words like "task-123"
+    assert !contains_secret_or_loopback("Completed task-123 and disk-offload on ce://market/rfq/99")
+    assert contains_secret_or_loopback("Proxy at http://127.0.0.1:7780/ce/market")
+    assert contains_secret_or_loopback("Try https://localhost:8443/api")
+    assert contains_secret_or_loopback("Leaked key sk-proj-9876543210")
+    assert contains_secret_or_loopback("Token=ghp_1234567890abcdef")
+    assert contains_secret_or_loopback("-----BEGIN PRIVATE KEY-----\nMIIE...")
+    assert contains_secret_or_loopback("AWS key AKIAIOSFODNN7EXAMPLE")
+
+    let rfq = ThreadPost {
+        post_id: "rfq-cnc-500",
+        parent_post_id: "",
+        target_ref: "vertical:factory",
+        author_id: "buyer-leif",
+        kind: PostKind.RFQ,
+        title: "Need 500x anodized aluminum housings",
+        body: "Looking for ISO-9001 CNC partner delivering to Stockholm via DDP.",
+        quoted_price_minor: 500000,
+        currency: Currency.Usd,
+        verified_order_ref: "",
+        upvotes: 0,
+        reposts: 0,
+        tombstoned: false,
+        tombstone_reason: "",
+        created_at_s: 1798501000,
+    }
+    validate_thread_post(rfq)?
+
+    let up = upvote_post(rfq)?
+    let rep = repost_post(up)?
+    assert rep.upvotes == 1
+    assert rep.reposts == 1
+
+    // Secret-leaking post rejected fail-closed
+    let leaky = ThreadPost {
+        post_id: "post-leak",
+        parent_post_id: "rfq-cnc-500",
+        target_ref: "rfq-cnc-500",
+        author_id: "bad-actor",
+        kind: PostKind.Discussion,
+        title: "",
+        body: "Use my key ghp_supersecret12345 to pull CAD files",
+        quoted_price_minor: 0,
+        currency: Currency.Usd,
+        verified_order_ref: "",
+        upvotes: 0,
+        reposts: 0,
+        tombstoned: false,
+        tombstone_reason: "",
+        created_at_s: 1798501010,
+    }
+    assert (try validate_thread_post(leaky)) == .Err(ThreadError.SecretOrLoopbackLeak)
+
+    // VerifiedReview requires verified_order_ref
+    let bad_review = ThreadPost {
+        post_id: "rev-post-1",
+        parent_post_id: "",
+        target_ref: "cap-001",
+        author_id: "buyer-carol",
+        kind: PostKind.VerifiedReview,
+        title: "",
+        body: "Great relay!",
+        quoted_price_minor: 0,
+        currency: Currency.Usd,
+        verified_order_ref: "",
+        upvotes: 0,
+        reposts: 0,
+        tombstoned: false,
+        tombstone_reason: "",
+        created_at_s: 1798501020,
+    }
+    assert (try validate_thread_post(bad_review)) == .Err(ThreadError.MissingVerifiedOrderRef)
+
+    // Tombstone scrubs content and blocks further upvotes/reposts/re-tombstoning
+    let tomb = tombstone_post(rep, "spam duplicate")?
+    assert tomb.tombstoned
+    assert tomb.body == "[removed]"
+    assert tomb.title == "[removed]"
+    assert (try upvote_post(tomb)) == .Err(ThreadError.CannotInteractWithTombstone)
+    assert (try repost_post(tomb)) == .Err(ThreadError.CannotInteractWithTombstone)
+    assert (try tombstone_post(tomb, "again")) == .Err(ThreadError.AlreadyTombstoned)
+
+    // Competitive bid matching ignores self-bid, over-budget bid, wrong currency, and tombstoned bid
+    let bids: [ThreadPost; 5] = [
+        ThreadPost {
+            post_id: "bid-self",
+            parent_post_id: "rfq-cnc-500",
+            target_ref: "rfq-cnc-500",
+            author_id: "  BUYER-LEIF ",
+            kind: PostKind.Bid,
+            title: "",
+            body: "Self bid attempt",
+            quoted_price_minor: 100000,
+            currency: Currency.Usd,
+            verified_order_ref: "",
+            upvotes: 0,
+            reposts: 0,
+            tombstoned: false,
+            tombstone_reason: "",
+            created_at_s: 1798501100,
+        },
+        ThreadPost {
+            post_id: "bid-over",
+            parent_post_id: "rfq-cnc-500",
+            target_ref: "rfq-cnc-500",
+            author_id: "factory-a",
+            kind: PostKind.Bid,
+            title: "",
+            body: "High quote",
+            quoted_price_minor: 550000,
+            currency: Currency.Usd,
+            verified_order_ref: "",
+            upvotes: 0,
+            reposts: 0,
+            tombstoned: false,
+            tombstone_reason: "",
+            created_at_s: 1798501101,
+        },
+        ThreadPost {
+            post_id: "bid-tomb",
+            parent_post_id: "rfq-cnc-500",
+            target_ref: "rfq-cnc-500",
+            author_id: "factory-b",
+            kind: PostKind.Bid,
+            title: "",
+            body: "[removed]",
+            quoted_price_minor: 200000,
+            currency: Currency.Usd,
+            verified_order_ref: "",
+            upvotes: 0,
+            reposts: 0,
+            tombstoned: true,
+            tombstone_reason: "fraud",
+            created_at_s: 1798501102,
+        },
+        ThreadPost {
+            post_id: "bid-winner",
+            parent_post_id: "rfq-cnc-500",
+            target_ref: "rfq-cnc-500",
+            author_id: "factory-sz-iso",
+            kind: PostKind.Bid,
+            title: "",
+            body: "5-axis CNC DDP Stockholm in 10 days",
+            quoted_price_minor: 410000,
+            currency: Currency.Usd,
+            verified_order_ref: "",
+            upvotes: 0,
+            reposts: 0,
+            tombstoned: false,
+            tombstone_reason: "",
+            created_at_s: 1798501103,
+        },
+        ThreadPost {
+            post_id: "bid-higher",
+            parent_post_id: "rfq-cnc-500",
+            target_ref: "rfq-cnc-500",
+            author_id: "factory-eu",
+            kind: PostKind.Bid,
+            title: "",
+            body: "EU CNC quote",
+            quoted_price_minor: 460000,
+            currency: Currency.Usd,
+            verified_order_ref: "",
+            upvotes: 0,
+            reposts: 0,
+            tombstoned: false,
+            tombstone_reason: "",
+            created_at_s: 1798501104,
+        },
+    ]
+    let .Some(win) = select_best_rfq_bid(rfq, bids) else {
+        assert false
+        return
+    }
+    assert win.post_id == "bid-winner"
+    assert win.quoted_price_minor == 410000
+}
+
+test "supply_chain 6-stage fulfillment tracker enforces strict sequential stages and monotonic time" {
+    let t0 = create_shipment_tracker("ord-hw-1", "fac-sz-01", "dhl-ddp", 1000)?
+    assert t0.stage == FulfillmentStage.Quoted
+
+    // Cannot skip directly to Manufacturing
+    assert (try advance_to_manufacturing(t0, "batch-1", 1010)) == .Err(SupplyChainError.InvalidStageTransition)
+
+    // Cannot regress timestamp
+    assert (try advance_to_escrow_funded(t0, "esc-1", 999)) == .Err(SupplyChainError.TimestampRegression)
+
+    let t1 = advance_to_escrow_funded(t0, "escrow-tx-001", 1010)?
+    assert t1.stage == FulfillmentStage.EscrowFunded
+
+    let t2 = advance_to_manufacturing(t1, "blake3:mfg-batch-001", 1020)?
+    assert t2.stage == FulfillmentStage.Manufacturing
+
+    let t3 = advance_to_quality_verified(t2, "blake3:qc-cmm-pass-001", 1030)?
+    assert t3.stage == FulfillmentStage.QualityVerified
+
+    let t4 = advance_to_in_transit(t3, "DHL-SE-99887766", "blake3:ddp-customs-eu-001", 1040)?
+    assert t4.stage == FulfillmentStage.InTransit
+    assert t4.tracking_code == "DHL-SE-99887766"
+
+    let t5 = advance_to_delivered(t4, "blake3:pod-signed-leif", 1050)?
+    assert t5.stage == FulfillmentStage.Delivered
+    assert t5.delivery_receipt_hash == "blake3:pod-signed-leif"
+
+    // Terminal stage rejects further transitions
+    assert (try advance_to_delivered(t5, "dup", 1060)) == .Err(SupplyChainError.InvalidStageTransition)
+
+    let dec = std.json.decode<ShipmentTracker>(std.json.encode(t5))?
+    assert dec == t5
+}
+
+test "stack bundle quote and referral split conserve exact gross == platform + referral + seller with zero overflow" {
+    let items: [BundleItem; 3] = [
+        BundleItem {
+            listing_id: "sw-cad-viewer",
+            seller_id: "seller-sw",
+            unit_price_minor: 25000,
+            qty: 1,
+            currency: Currency.Usd,
+        },
+        BundleItem {
+            listing_id: "hw-enclosure",
+            seller_id: "seller-fac",
+            unit_price_minor: 15000,
+            qty: 4,
+            currency: Currency.Usd,
+        },
+        BundleItem {
+            listing_id: "log-ddp",
+            seller_id: "seller-dhl",
+            unit_price_minor: 15000,
+            qty: 1,
+            currency: Currency.Usd,
+        },
+    ]
+    // Gross = 25000 + 60000 + 15000 = 100000; platform 250 bps (2500), referral 500 bps (5000), seller = 92500
+    let q = quote_stack_bundle(items, 250, 500)?
+    assert q.item_count == 3
+    assert q.gross_minor == 100000
+    assert q.platform_fee_minor == 2500
+    assert q.referral_fee_minor == 5000
+    assert q.seller_payout_minor == 92500
+    assert q.platform_fee_minor + q.referral_fee_minor + q.seller_payout_minor == q.gross_minor
+
+    // Extreme u64.MAX conservation without overflow
+    let max_split = compute_referral_split(std.u64.MAX, 333, 667)?
+    assert max_split.platform_fee_minor + max_split.referral_fee_minor + max_split.seller_payout_minor == std.u64.MAX
+
+    // Reject platform_bps + referral_bps > 10000
+    assert (try compute_referral_split(100000, 6000, 4001)) == .Err(SupplyChainError.InvalidFeeSplitBps)
+
+    // Reject mixed currencies in bundle
+    let mixed: [BundleItem; 2] = [
+        BundleItem { listing_id: "a", seller_id: "s1", unit_price_minor: 100, qty: 1, currency: Currency.Usd },
+        BundleItem { listing_id: "b", seller_id: "s2", unit_price_minor: 100, qty: 1, currency: Currency.Eur },
+    ]
+    assert (try quote_stack_bundle(mixed, 250, 250)) == .Err(SupplyChainError.CurrencyMismatch)
+}
+
+test "3-of-5 dispute arbitration blocks self-arbitration, duplicates, and requires passkey owner_sig_ref" {
+    // Reject buyer or seller sneaking onto panel (even with case/whitespace obfuscation)
+    let bad_panel: [str; 5] = ["arb-1", "arb-2", "  BUYER-CAROL ", "arb-4", "arb-5"]
+    let req_1 = ArbitrationOpenRequest {
+        case_id: "case-1",
+        order_id: "ord-1",
+        buyer_id: "buyer-carol",
+        seller_id: "seller-bob",
+    }
+    assert (try open_arbitration_case(req_1, bad_panel))
+        == .Err(SupplyChainError.SelfArbitrationNotAllowed)
+
+    // Reject panel size != 5
+    let short_panel: [str; 3] = ["arb-1", "arb-2", "arb-3"]
+    let req_2 = ArbitrationOpenRequest {
+        case_id: "case-2",
+        order_id: "ord-1",
+        buyer_id: "buyer-carol",
+        seller_id: "seller-bob",
+    }
+    assert (try open_arbitration_case(req_2, short_panel))
+        == .Err(SupplyChainError.InvalidPanelSize)
+
+    // Reject duplicate arbiter on panel
+    let dup_panel: [str; 5] = ["arb-1", "ARB-1", "arb-3", "arb-4", "arb-5"]
+    let req_3 = ArbitrationOpenRequest {
+        case_id: "case-3",
+        order_id: "ord-1",
+        buyer_id: "buyer-carol",
+        seller_id: "seller-bob",
+    }
+    assert (try open_arbitration_case(req_3, dup_panel))
+        == .Err(SupplyChainError.DuplicateArbiter)
+
+    let panel: [str; 5] = ["arb-1", "arb-2", "arb-3", "arb-4", "arb-5"]
+    let req_ok = ArbitrationOpenRequest {
+        case_id: "case-100",
+        order_id: "ord-100",
+        buyer_id: "buyer-carol",
+        seller_id: "seller-bob",
+    }
+    let c0 = open_arbitration_case(req_ok, panel)?
+
+    // Non-panel voter blocked
+    assert (try cast_arbiter_vote(c0, ArbiterVote {
+        arbiter_id: "outsider-99",
+        verdict: ArbiterVerdict.RefundToBuyer,
+        evidence_hash: "blake3:ev0",
+        voted_at_s: 10,
+    })) == .Err(SupplyChainError.ArbiterNotOnPanel)
+
+    let c1 = cast_arbiter_vote(c0, ArbiterVote {
+        arbiter_id: "arb-1",
+        verdict: ArbiterVerdict.RefundToBuyer,
+        evidence_hash: "blake3:ev1",
+        voted_at_s: 11,
+    })?
+    // Duplicate vote from same arbiter blocked
+    assert (try cast_arbiter_vote(c1, ArbiterVote {
+        arbiter_id: " ARB-1 ",
+        verdict: ArbiterVerdict.RefundToBuyer,
+        evidence_hash: "blake3:ev1b",
+        voted_at_s: 12,
+    })) == .Err(SupplyChainError.DuplicateVote)
+
+    let c2 = cast_arbiter_vote(c1, ArbiterVote {
+        arbiter_id: "arb-2",
+        verdict: ArbiterVerdict.RefundToBuyer,
+        evidence_hash: "blake3:ev2",
+        voted_at_s: 13,
+    })?
+    // 2 votes is not yet quorum (need 3-of-5)
+    assert tally_arbitration_quorum(c2).is_none()
+    assert (try execute_arbitration_settlement(c2, "passkey-sig-leif")) == .Err(SupplyChainError.QuorumNotReached)
+
+    let c3 = cast_arbiter_vote(c2, ArbiterVote {
+        arbiter_id: "arb-3",
+        verdict: ArbiterVerdict.RefundToBuyer,
+        evidence_hash: "blake3:ev3",
+        voted_at_s: 14,
+    })?
+    assert tally_arbitration_quorum(c3) == .Some(ArbiterVerdict.RefundToBuyer)
+
+    // Passkey lock: empty or control-char owner_sig_ref rejected fail-closed
+    assert (try execute_arbitration_settlement(c3, "")) == .Err(SupplyChainError.MissingOwnerSignature)
+    assert (try execute_arbitration_settlement(c3, "sig\nforged")) == .Err(SupplyChainError.MissingOwnerSignature)
+
+    let settled = execute_arbitration_settlement(c3, "passkey-sig-leif-2026")?
+    assert settled.resolved
+    assert settled.final_verdict == .Some(ArbiterVerdict.RefundToBuyer)
+    assert settled.owner_sig_ref == "passkey-sig-leif-2026"
+}
+
+test "agent RFQ auto-negotiation stages valid bids and never bypasses the 4 passkey locks" {
+    assert is_passkey_locked(PasskeyAction.Pay)
+    assert is_passkey_locked(PasskeyAction.SignLegal)
+    assert is_passkey_locked(PasskeyAction.PermanentDelete)
+    assert is_passkey_locked(PasskeyAction.ExternalSend)
+
+    let env = AgentNegotiationEnvelope {
+        agent_id: "bot-procurement-01",
+        buyer_id: "org-ce-net",
+        budget_ceiling_minor: 200000,
+        max_unit_price_minor: 5000,
+        required_qty: 30,
+        currency: Currency.Usd,
+        min_seller_trust: 750,
+        auto_stage_only: true,
+    }
+    let good_bid = AgentBidCandidate {
+        bid_id: "bid-ok-1",
+        seller_id: "factory-sz-verified",
+        unit_price_minor: 4500,
+        qty: 50,
+        currency: Currency.Usd,
+        seller_trust_score: 840,
+        requires_external_send: false,
+    }
+    let staged = evaluate_agent_rfq_bid(env, good_bid)?
+    assert staged.total_minor == 135000
+    assert staged.staged_for_passkey_approval
+    assert staged.blocked_passkey_action == PasskeyAction.Pay
+
+    // Reject auto_stage_only == false (cannot bypass Pay passkey lock!)
+    let unsafe_env = AgentNegotiationEnvelope {
+        agent_id: "bot-procurement-01",
+        buyer_id: "org-ce-net",
+        budget_ceiling_minor: 200000,
+        max_unit_price_minor: 5000,
+        required_qty: 30,
+        currency: Currency.Usd,
+        min_seller_trust: 750,
+        auto_stage_only: false,
+    }
+    assert (try evaluate_agent_rfq_bid(unsafe_env, good_bid)) == .Err(SupplyChainError.PasskeyBypassForbidden)
+
+    // Reject ExternalSend attempt
+    let ext_bid = AgentBidCandidate {
+        bid_id: "bid-ext",
+        seller_id: "factory-sz-verified",
+        unit_price_minor: 4500,
+        qty: 50,
+        currency: Currency.Usd,
+        seller_trust_score: 840,
+        requires_external_send: true,
+    }
+    assert (try evaluate_agent_rfq_bid(env, ext_bid)) == .Err(SupplyChainError.PasskeyLockedExternalSend)
+
+    // Reject low trust score, unit price cap, and budget ceiling
+    let low_trust = AgentBidCandidate {
+        bid_id: "bid-low",
+        seller_id: "factory-new",
+        unit_price_minor: 4000,
+        qty: 50,
+        currency: Currency.Usd,
+        seller_trust_score: 749,
+        requires_external_send: false,
+    }
+    assert (try evaluate_agent_rfq_bid(env, low_trust)) == .Err(SupplyChainError.TrustScoreTooLow)
+
+    let over_unit = AgentBidCandidate {
+        bid_id: "bid-u",
+        seller_id: "factory-x",
+        unit_price_minor: 5001,
+        qty: 50,
+        currency: Currency.Usd,
+        seller_trust_score: 900,
+        requires_external_send: false,
+    }
+    assert (try evaluate_agent_rfq_bid(env, over_unit)) == .Err(SupplyChainError.UnitPriceExceedsCap)
+}
+
+test "v0.4.0 C-ABI FFI exports enforce trust, vouch, referral split, GitHub/ce://git, secret scan, and RFQ admission" {
+    // cmc_trust_score
+    let score = cmc_trust_score(10, 5, 3, 5, 480, 9900, 0, 0, 1u8)
+    assert score <= 1000 && score > 700
+    assert cmc_trust_score(0, 1, 2, 0, 0, 10000, 0, 0, 1u8) == std.u32.MAX
+    assert cmc_trust_score(0, 0, 0, 1, 501, 10000, 0, 0, 1u8) == std.u32.MAX
+
+    // cmc_verify_vouch
+    assert cmc_verify_vouch(std.bytes.of_str("alice"), std.bytes.of_str("bob"), 800, 5000) == 1u8
+    assert cmc_verify_vouch(std.bytes.of_str(" ALICE "), std.bytes.of_str("alice"), 800, 5000) == 0u8
+    assert cmc_verify_vouch(std.bytes.of_str("alice"), std.bytes.of_str("bob"), 1001, 5000) == 0u8
+    assert cmc_verify_vouch(std.bytes.of_str("alice"), std.bytes.of_str("bob"), 800, 0) == 0u8
+
+    // cmc_referral_split_minor & cmc_bundle_seller_payout_minor
+    let plat = cmc_platform_fee_bps(100_000, 250)
+    let refr = cmc_referral_split_minor(100_000, 250, 500)
+    let sell = cmc_bundle_seller_payout_minor(100_000, 250, 500)
+    assert plat == 2_500
+    assert refr == 5_000
+    assert sell == 92_500
+    assert plat + refr + sell == 100_000
+    assert cmc_referral_split_minor(100_000, 6000, 4001) == std.u64.MAX
+    assert cmc_bundle_seller_payout_minor(100_000, 6000, 4001) == std.u64.MAX
+
+    // cmc_validate_github_handle & cmc_validate_ce_git_uri
+    assert cmc_validate_github_handle(std.bytes.of_str("ce-net-labs")) == 1u8
+    assert cmc_validate_github_handle(std.bytes.of_str("-bad--handle")) == 0u8
+    assert cmc_validate_ce_git_uri(std.bytes.of_str("ce://git/ce-net/market")) == 1u8
+    assert cmc_validate_ce_git_uri(std.bytes.of_str("http://127.0.0.1:7780/git/x")) == 0u8
+
+    // cmc_contains_secret_or_loopback
+    assert cmc_contains_secret_or_loopback(std.bytes.of_str("Normal task-42 note")) == 0u8
+    assert cmc_contains_secret_or_loopback(std.bytes.of_str("sk-live-secret999")) == 1u8
+    assert cmc_contains_secret_or_loopback(std.bytes.of_str("http://127.0.0.1:7780/ce/x")) == 1u8
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    assert cmc_contains_secret_or_loopback(bad_utf8) == 1u8
+
+    // cmc_rfq_bid_admissible
+    assert cmc_rfq_bid_admissible(4500, 30, 5000, 200000, 840, 750, 1u8, 0u8) == 1u8
+    assert cmc_rfq_bid_admissible(4500, 30, 5000, 200000, 840, 750, 0u8, 0u8) == 0u8
+    assert cmc_rfq_bid_admissible(4500, 30, 5000, 200000, 840, 750, 1u8, 1u8) == 0u8
+    assert cmc_rfq_bid_admissible(4500, 30, 5000, 100000, 840, 750, 1u8, 0u8) == 0u8
+}

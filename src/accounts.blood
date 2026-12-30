@@ -1,0 +1,373 @@
+namespace ce_market_commerce
+
+pub const ED25519_PUBKEY_HEX_LEN: u64 = 64
+pub const ATTESTATION_DIGEST_HEX_LEN: u64 = 64
+pub const MAX_GITHUB_HANDLE_LEN: u64 = 39
+pub const MAX_GITHUB_REPO_NAME_LEN: u64 = 100
+pub const MIN_MARKET_HANDLE_LEN: u64 = 3
+pub const MAX_MARKET_HANDLE_LEN: u64 = 32
+
+/// Participant class for unified human & AI agent marketplace accounts.
+@derive(Copy, Eq, std.Json)
+pub enum AccountKind {
+    Human,
+    AutonomousBot,
+    Organization,
+    Factory,
+    LogisticsProvider,
+    ComputeProvider,
+}
+
+/// CE-SCOPE-20 capability visibility scope.
+@derive(Copy, Eq, std.Json)
+pub enum CeScope {
+    Public,
+    OrgInternal,
+    DeviceLocal,
+    OwnerPrivate,
+    CapabilityGated,
+}
+
+/// Signed GitHub identity and repository provenance binding.
+@derive(Eq, std.Json)
+pub struct GitHubBinding {
+    pub github_handle: str,
+    pub github_repo: str,
+    pub attestation_digest_hex: str,
+}
+
+/// Native `ce://git` repository provenance binding.
+@derive(Eq, std.Json)
+pub struct CeGitBinding {
+    pub repo_uri: str,
+    pub commit_sha_hex: str,
+    pub signed_tag: str,
+}
+
+/// Verified human or AI agent marketplace account with Ed25519 identity,
+/// optional GitHub / `ce://git` bindings, CE-SCOPE-20 scope, and social graph counters.
+@derive(Eq, std.Json)
+pub struct MarketAccount {
+    pub account_id: str,
+    pub handle: str,
+    pub display_name: str,
+    pub kind: AccountKind,
+    pub ed25519_pubkey_hex: str,
+    pub scope: CeScope,
+    pub github: Option<GitHubBinding>,
+    pub ce_git: Option<CeGitBinding>,
+    pub followers_count: u64,
+    pub following_count: u64,
+    pub verified: bool,
+    pub created_at_s: u64,
+}
+
+/// Result pair from a checked follow or unfollow transition.
+@derive(Eq, std.Json)
+pub struct FollowUpdate {
+    pub follower: MarketAccount,
+    pub target: MarketAccount,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum AccountError {
+    EmptyAccountId,
+    InvalidHandle,
+    SpoofedHandle,
+    EmptyDisplayName,
+    InvalidControlChar,
+    InvalidEd25519Pubkey,
+    InvalidGitHubHandle,
+    InvalidGitHubRepo,
+    InvalidAttestationDigest,
+    InvalidCeGitUri,
+    InvalidCommitSha,
+    SelfFollowNotAllowed,
+    CounterOverflow,
+    CounterUnderflow,
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    let is_digit = b >= 48 && b <= 57
+    let is_lower = b >= 97 && b <= 102
+    let is_upper = b >= 65 && b <= 70
+    is_digit || is_lower || is_upper
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    let is_digit = b >= 48 && b <= 57
+    let is_lower = b >= 97 && b <= 122
+    let is_upper = b >= 65 && b <= 90
+    is_digit || is_lower || is_upper
+}
+
+/// Checks whether `s` has exact byte length `exact_len`, contains only ASCII hex digits,
+/// and is not all `'0'` bytes.
+pub fn is_valid_non_zero_hex(s: str, exact_len: u64) -> bool {
+    if s.len() != exact_len {
+        return false
+    }
+    let any_non_zero = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_hex_byte(b) {
+            return false
+        }
+        if b != 48 {
+            any_non_zero = true
+        }
+    }
+    any_non_zero
+}
+
+/// Validates a 32-byte Ed25519 public key encoded as 64 non-zero ASCII hex characters.
+pub fn is_valid_ed25519_pubkey_hex(hex: str) -> bool {
+    is_valid_non_zero_hex(hex, ED25519_PUBKEY_HEX_LEN)
+}
+
+/// Strict fail-closed validation of a GitHub username (`1..=39` ASCII alnum or single `-`,
+/// no leading/trailing `-`, no consecutive `--`, no whitespace or control characters).
+pub fn is_valid_github_handle(handle: str) -> bool {
+    let n = handle.len()
+    if n == 0 || n > MAX_GITHUB_HANDLE_LEN {
+        return false
+    }
+    let first = handle.byte(0)
+    let last = handle.byte(n - 1)
+    if first == 45 || last == 45 {
+        return false
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = handle.byte(i)
+        if !is_ascii_alnum_byte(b) && b != 45 {
+            return false
+        }
+        if b == 45 && prev_dash {
+            return false
+        }
+        prev_dash = b == 45
+    }
+    true
+}
+
+/// Strict fail-closed validation of a GitHub repository slug (`owner/repo`).
+pub fn is_valid_github_repo(repo: str) -> bool {
+    if has_ctrl_char(repo) {
+        return false
+    }
+    let slash_idx = repo.find("/") catch { NotFound { .. } => return false }
+    let owner = repo[0..slash_idx].clone()
+    let name = repo[slash_idx + 1..repo.len()].clone()
+    if !is_valid_github_handle(owner) {
+        return false
+    }
+    let n = name.len()
+    if n == 0 || n > MAX_GITHUB_REPO_NAME_LEN {
+        return false
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let ok = is_ascii_alnum_byte(b) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict fail-closed validation of a native `ce://git/<owner>/<repo>` URI.
+pub fn is_valid_ce_git_uri(uri: str) -> bool {
+    if !uri.starts_with("ce://git/") {
+        return false
+    }
+    if uri.len() <= 9 {
+        return false
+    }
+    if !is_valid_ce_uri(uri) {
+        return false
+    }
+    let path = uri[9..uri.len()].clone()
+    if path.trim().is_empty() || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    true
+}
+
+/// Checks whether a normalized handle attempts to spoof reserved system identities.
+pub fn is_reserved_spoof_handle(handle: str) -> bool {
+    let low = ascii_lower(handle.trim())
+    low == "admin"
+        || low == "administrator"
+        || low == "root"
+        || low == "system"
+        || low == "ce-net"
+        || low == "cenet"
+        || low == "official"
+        || low == "support"
+        || low == "moderator"
+        || low == "passkey"
+        || low == "escrow"
+        || low == "security"
+}
+
+/// Strict validation of a marketplace handle (`3..=32` chars, starts with alnum,
+/// `[a-zA-Z0-9_-]`, no trailing separator, no control chars or spoofed names).
+pub fn is_valid_market_handle(handle: str) -> bool {
+    let n = handle.len()
+    if n < MIN_MARKET_HANDLE_LEN || n > MAX_MARKET_HANDLE_LEN {
+        return false
+    }
+    if !is_ascii_alnum_byte(handle.byte(0)) {
+        return false
+    }
+    let last = handle.byte(n - 1)
+    if last == 45 || last == 95 {
+        return false
+    }
+    for i in 0..n {
+        let b = handle.byte(i)
+        if !is_ascii_alnum_byte(b) && b != 45 && b != 95 {
+            return false
+        }
+    }
+    !is_reserved_spoof_handle(handle)
+}
+
+/// Fail-closed validation of a `GitHubBinding`.
+pub fn validate_github_binding(b: GitHubBinding) fails { AccountError } {
+    if !is_valid_github_handle(b.github_handle) {
+        fail .InvalidGitHubHandle
+    }
+    if !b.github_repo.is_empty() && !is_valid_github_repo(b.github_repo) {
+        fail .InvalidGitHubRepo
+    }
+    if !is_valid_non_zero_hex(b.attestation_digest_hex, ATTESTATION_DIGEST_HEX_LEN) {
+        fail .InvalidAttestationDigest
+    }
+}
+
+/// Fail-closed validation of a native `CeGitBinding`.
+pub fn validate_ce_git_binding(b: CeGitBinding) fails { AccountError } {
+    if !is_valid_ce_git_uri(b.repo_uri) {
+        fail .InvalidCeGitUri
+    }
+    let sha_ok =
+        is_valid_non_zero_hex(b.commit_sha_hex, 40) || is_valid_non_zero_hex(b.commit_sha_hex, 64)
+    if !sha_ok {
+        fail .InvalidCommitSha
+    }
+    if has_ctrl_char(b.signed_tag) || b.signed_tag.len() > 128 {
+        fail .InvalidControlChar
+    }
+}
+
+/// Fail-closed validation for a `MarketAccount` (human, bot, org, factory, logistics, compute).
+pub fn validate_account(acc: MarketAccount) fails { AccountError } {
+    if acc.account_id.trim().is_empty() || has_ctrl_char(acc.account_id) {
+        fail .EmptyAccountId
+    }
+    if has_ctrl_char(acc.handle) {
+        fail .InvalidControlChar
+    }
+    if is_reserved_spoof_handle(acc.handle) {
+        fail .SpoofedHandle
+    }
+    if !is_valid_market_handle(acc.handle) {
+        fail .InvalidHandle
+    }
+    if acc.display_name.trim().is_empty() || has_ctrl_char(acc.display_name) {
+        fail .EmptyDisplayName
+    }
+    if !is_valid_ed25519_pubkey_hex(acc.ed25519_pubkey_hex) {
+        fail .InvalidEd25519Pubkey
+    }
+    if acc.github is .Some(gh) {
+        validate_github_binding(gh)?
+    }
+    if acc.ce_git is .Some(cg) {
+        validate_ce_git_binding(cg)?
+    }
+}
+
+priv fn clone_github_opt(opt: Option<GitHubBinding>) -> Option<GitHubBinding> {
+    match opt {
+        .Some(gh) => .Some(GitHubBinding {
+            github_handle: gh.github_handle.clone(),
+            github_repo: gh.github_repo.clone(),
+            attestation_digest_hex: gh.attestation_digest_hex.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn clone_ce_git_opt(opt: Option<CeGitBinding>) -> Option<CeGitBinding> {
+    match opt {
+        .Some(cg) => .Some(CeGitBinding {
+            repo_uri: cg.repo_uri.clone(),
+            commit_sha_hex: cg.commit_sha_hex.clone(),
+            signed_tag: cg.signed_tag.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn clone_account_with_counts(
+    acc: MarketAccount,
+    followers_count: u64,
+    following_count: u64,
+) -> MarketAccount {
+    MarketAccount {
+        account_id: acc.account_id.clone(),
+        handle: acc.handle.clone(),
+        display_name: acc.display_name.clone(),
+        kind: acc.kind,
+        ed25519_pubkey_hex: acc.ed25519_pubkey_hex.clone(),
+        scope: acc.scope,
+        github: clone_github_opt(acc.github),
+        ce_git: clone_ce_git_opt(acc.ce_git),
+        followers_count: followers_count,
+        following_count: following_count,
+        verified: acc.verified,
+        created_at_s: acc.created_at_s,
+    }
+}
+
+/// Checked follow transition between two validated accounts, blocking self-follow
+/// (by normalized `account_id`, `handle`, or identical Ed25519 pubkey) and counter overflow.
+pub fn follow_account(follower: MarketAccount, target: MarketAccount) -> FollowUpdate fails { AccountError } {
+    validate_account(follower)?
+    validate_account(target)?
+    let same_id = ascii_lower(follower.account_id.trim()) == ascii_lower(target.account_id.trim())
+    let same_handle = ascii_lower(follower.handle.trim()) == ascii_lower(target.handle.trim())
+    let same_key = ascii_lower(follower.ed25519_pubkey_hex) == ascii_lower(target.ed25519_pubkey_hex)
+    if same_id || same_handle || same_key {
+        fail .SelfFollowNotAllowed
+    }
+    if follower.following_count == std.u64.MAX || target.followers_count == std.u64.MAX {
+        fail .CounterOverflow
+    }
+    FollowUpdate {
+        follower: clone_account_with_counts(follower, follower.followers_count, follower.following_count + 1),
+        target: clone_account_with_counts(target, target.followers_count + 1, target.following_count),
+    }
+}
+
+/// Checked unfollow transition preventing self-unfollow and counter underflow.
+pub fn unfollow_account(follower: MarketAccount, target: MarketAccount) -> FollowUpdate fails { AccountError } {
+    validate_account(follower)?
+    validate_account(target)?
+    if ascii_lower(follower.account_id.trim()) == ascii_lower(target.account_id.trim()) {
+        fail .SelfFollowNotAllowed
+    }
+    if follower.following_count == 0 || target.followers_count == 0 {
+        fail .CounterUnderflow
+    }
+    FollowUpdate {
+        follower: clone_account_with_counts(follower, follower.followers_count, follower.following_count - 1),
+        target: clone_account_with_counts(target, target.followers_count - 1, target.following_count),
+    }
+}

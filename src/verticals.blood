@@ -1,0 +1,262 @@
+namespace ce_market_commerce
+
+pub const MAX_SLA_UPTIME_BPS: u32 = 10000
+pub const MAX_VERTICAL_TAGS: u64 = 16
+pub const MAX_TAG_LEN: u64 = 40
+
+/// Universal sellable marketplace verticals covering software, games, AI systems,
+/// compute, human/agent services, factories, logistics, hardware, data, governance,
+/// physical goods, and multi-item bundles.
+@derive(Copy, Eq, std.Json)
+pub enum MarketVertical {
+    Software,
+    Game,
+    AISystem,
+    Compute,
+    Service,
+    Factory,
+    Logistics,
+    Hardware,
+    Data,
+    Governance,
+    PhysicalGood,
+    Bundle,
+}
+
+/// Fulfillment lifecycle mode governing delivery proof and escrow settlement.
+@derive(Copy, Eq, std.Json)
+pub enum FulfillmentMode {
+    InstantCapability,
+    MeteredCompute,
+    MilestoneFactory,
+    TrackedShipment,
+    Subscription,
+}
+
+/// Deterministic integer-only SLA contract metadata for a marketplace listing.
+@derive(Copy, Eq, std.Json)
+pub struct SlaMetadata {
+    pub uptime_target_bps: u32,
+    pub max_response_minutes: u32,
+    pub max_delivery_hours: u32,
+    pub escrow_hold_hours: u32,
+    pub dispute_window_hours: u32,
+}
+
+/// Extended universal social-commerce listing bridging legacy `Listing` with
+/// vertical classification, fulfillment mode, SLA guarantees, and repo provenance.
+@derive(Eq, std.Json)
+pub struct VerticalListing {
+    pub listing: Listing,
+    pub vertical: MarketVertical,
+    pub fulfillment: FulfillmentMode,
+    pub sla: SlaMetadata,
+    pub repo_uri: str,
+    pub tags: Vec<str>,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum VerticalError {
+    InvalidListing,
+    IncompatibleFulfillment,
+    InvalidSlaUptimeBps,
+    ZeroResponseWindow,
+    MissingDeliveryWindow,
+    ZeroDisputeWindow,
+    InvalidRepoUri,
+    TooManyTags,
+    InvalidTag,
+}
+
+/// Default fulfillment mode for a given universal marketplace vertical.
+pub fn default_fulfillment_for(vertical: MarketVertical) -> FulfillmentMode {
+    match vertical {
+        MarketVertical.Software => FulfillmentMode.InstantCapability,
+        MarketVertical.Game => FulfillmentMode.InstantCapability,
+        MarketVertical.AISystem => FulfillmentMode.Subscription,
+        MarketVertical.Compute => FulfillmentMode.MeteredCompute,
+        MarketVertical.Service => FulfillmentMode.MilestoneFactory,
+        MarketVertical.Factory => FulfillmentMode.MilestoneFactory,
+        MarketVertical.Logistics => FulfillmentMode.TrackedShipment,
+        MarketVertical.Hardware => FulfillmentMode.TrackedShipment,
+        MarketVertical.Data => FulfillmentMode.InstantCapability,
+        MarketVertical.Governance => FulfillmentMode.InstantCapability,
+        MarketVertical.PhysicalGood => FulfillmentMode.TrackedShipment,
+        MarketVertical.Bundle => FulfillmentMode.InstantCapability,
+    }
+}
+
+/// Checks whether a fulfillment mode is valid for a given marketplace vertical.
+pub fn is_fulfillment_compatible(vertical: MarketVertical, mode: FulfillmentMode) -> bool {
+    match vertical {
+        MarketVertical.Software => {
+            (mode is FulfillmentMode.InstantCapability) || (mode is FulfillmentMode.Subscription)
+        }
+        MarketVertical.Game => {
+            (mode is FulfillmentMode.InstantCapability) || (mode is FulfillmentMode.Subscription)
+        }
+        MarketVertical.AISystem => {
+            (mode is FulfillmentMode.InstantCapability)
+                || (mode is FulfillmentMode.MeteredCompute)
+                || (mode is FulfillmentMode.Subscription)
+        }
+        MarketVertical.Compute => {
+            (mode is FulfillmentMode.MeteredCompute)
+                || (mode is FulfillmentMode.InstantCapability)
+                || (mode is FulfillmentMode.Subscription)
+        }
+        MarketVertical.Service => {
+            (mode is FulfillmentMode.MilestoneFactory)
+                || (mode is FulfillmentMode.Subscription)
+                || (mode is FulfillmentMode.InstantCapability)
+        }
+        MarketVertical.Factory => {
+            (mode is FulfillmentMode.MilestoneFactory) || (mode is FulfillmentMode.TrackedShipment)
+        }
+        MarketVertical.Logistics => {
+            (mode is FulfillmentMode.TrackedShipment) || (mode is FulfillmentMode.MilestoneFactory)
+        }
+        MarketVertical.Hardware => {
+            (mode is FulfillmentMode.TrackedShipment) || (mode is FulfillmentMode.MilestoneFactory)
+        }
+        MarketVertical.Data => {
+            (mode is FulfillmentMode.InstantCapability)
+                || (mode is FulfillmentMode.Subscription)
+                || (mode is FulfillmentMode.MeteredCompute)
+        }
+        MarketVertical.Governance => {
+            (mode is FulfillmentMode.InstantCapability) || (mode is FulfillmentMode.Subscription)
+        }
+        MarketVertical.PhysicalGood => {
+            (mode is FulfillmentMode.TrackedShipment) || (mode is FulfillmentMode.MilestoneFactory)
+        }
+        MarketVertical.Bundle => true,
+    }
+}
+
+/// Bridges a v0.4.0 `MarketVertical` to the backwards-compatible `ListingKind`.
+pub fn bridge_to_listing_kind(vertical: MarketVertical) -> ListingKind {
+    match vertical {
+        MarketVertical.Software => ListingKind.Capability,
+        MarketVertical.Game => ListingKind.Capability,
+        MarketVertical.AISystem => ListingKind.Capability,
+        MarketVertical.Data => ListingKind.Capability,
+        MarketVertical.Governance => ListingKind.Capability,
+        MarketVertical.Bundle => ListingKind.Capability,
+        MarketVertical.Compute => ListingKind.Compute,
+        MarketVertical.Service => ListingKind.Service,
+        MarketVertical.Logistics => ListingKind.Service,
+        MarketVertical.Factory => ListingKind.Hardware,
+        MarketVertical.Hardware => ListingKind.Hardware,
+        MarketVertical.PhysicalGood => ListingKind.Hardware,
+    }
+}
+
+/// Maps a legacy `ListingKind` into its canonical `MarketVertical`.
+pub fn bridge_from_listing_kind(kind: ListingKind) -> MarketVertical {
+    match kind {
+        ListingKind.Capability => MarketVertical.Software,
+        ListingKind.Service => MarketVertical.Service,
+        ListingKind.Compute => MarketVertical.Compute,
+        ListingKind.Hardware => MarketVertical.Hardware,
+    }
+}
+
+/// Stable numeric code (`0..=11`) for FFI and wire encoding of `MarketVertical`.
+pub fn vertical_code(vertical: MarketVertical) -> u8 {
+    match vertical {
+        MarketVertical.Software => 0u8,
+        MarketVertical.Game => 1u8,
+        MarketVertical.AISystem => 2u8,
+        MarketVertical.Compute => 3u8,
+        MarketVertical.Service => 4u8,
+        MarketVertical.Factory => 5u8,
+        MarketVertical.Logistics => 6u8,
+        MarketVertical.Hardware => 7u8,
+        MarketVertical.Data => 8u8,
+        MarketVertical.Governance => 9u8,
+        MarketVertical.PhysicalGood => 10u8,
+        MarketVertical.Bundle => 11u8,
+    }
+}
+
+/// Decodes a numeric vertical code (`0..=11`), returning `.None` for unknown codes.
+pub fn vertical_from_code(code: u8) -> Option<MarketVertical> {
+    if code == 0u8 {
+        .Some(MarketVertical.Software)
+    } else if code == 1u8 {
+        .Some(MarketVertical.Game)
+    } else if code == 2u8 {
+        .Some(MarketVertical.AISystem)
+    } else if code == 3u8 {
+        .Some(MarketVertical.Compute)
+    } else if code == 4u8 {
+        .Some(MarketVertical.Service)
+    } else if code == 5u8 {
+        .Some(MarketVertical.Factory)
+    } else if code == 6u8 {
+        .Some(MarketVertical.Logistics)
+    } else if code == 7u8 {
+        .Some(MarketVertical.Hardware)
+    } else if code == 8u8 {
+        .Some(MarketVertical.Data)
+    } else if code == 9u8 {
+        .Some(MarketVertical.Governance)
+    } else if code == 10u8 {
+        .Some(MarketVertical.PhysicalGood)
+    } else if code == 11u8 {
+        .Some(MarketVertical.Bundle)
+    } else {
+        .None
+    }
+}
+
+/// Fail-closed validation for `SlaMetadata` given a `FulfillmentMode`.
+pub fn validate_sla(sla: SlaMetadata, mode: FulfillmentMode) fails { VerticalError } {
+    if sla.uptime_target_bps > MAX_SLA_UPTIME_BPS {
+        fail .InvalidSlaUptimeBps
+    }
+    if sla.max_response_minutes == 0 {
+        fail .ZeroResponseWindow
+    }
+    let needs_delivery_window =
+        (mode is FulfillmentMode.MilestoneFactory) || (mode is FulfillmentMode.TrackedShipment)
+    if needs_delivery_window && sla.max_delivery_hours == 0 {
+        fail .MissingDeliveryWindow
+    }
+    if sla.dispute_window_hours == 0 {
+        fail .ZeroDisputeWindow
+    }
+}
+
+/// Fail-closed validation for a `VerticalListing` including inner `Listing`,
+/// vertical/fulfillment compatibility, SLA invariants, optional repo binding, and tags.
+pub fn validate_vertical_listing(vl: VerticalListing) fails { VerticalError } {
+    validate_listing(vl.listing) catch {
+        ListingError.EmptyId => fail .InvalidListing,
+        ListingError.EmptyTitle => fail .InvalidListing,
+        ListingError.EmptySeller => fail .InvalidListing,
+        ListingError.ZeroPrice => fail .InvalidListing,
+        ListingError.InvalidCapabilityUri => fail .InvalidListing,
+    }
+    if !is_fulfillment_compatible(vl.vertical, vl.fulfillment) {
+        fail .IncompatibleFulfillment
+    }
+    validate_sla(vl.sla, vl.fulfillment)?
+    if !vl.repo_uri.is_empty() {
+        let valid_repo = is_valid_ce_git_uri(vl.repo_uri) || is_valid_github_repo(vl.repo_uri)
+        if !valid_repo {
+            fail .InvalidRepoUri
+        }
+    }
+    if vl.tags.len() > MAX_VERTICAL_TAGS {
+        fail .TooManyTags
+    }
+    for i in 0..vl.tags.len() {
+        let raw_tag = vl.tags[i]
+        let trimmed = raw_tag.trim()
+        if trimmed.is_empty() || trimmed.len() > MAX_TAG_LEN || has_ctrl_char(raw_tag) {
+            fail .InvalidTag
+        }
+    }
+}

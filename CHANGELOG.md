@@ -2,6 +2,22 @@
 
 All notable changes to `ce-market-commerce-blood` (`ce_market_commerce`) are documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+### Added — Universal Social-Commerce Core (14-Feature Protocol, Blood `0.0.26`)
+- **`src/lib.blood`**: Protocol version (`0.4.0`) and `SocialCommerceProtocol` 14-feature manifest.
+- **`src/verticals.blood`**: 12 universal sellable verticals (`Software`, `Game`, `AISystem`, `Compute`, `Service`, `Factory`, `Logistics`, `Hardware`, `Data`, `Governance`, `PhysicalGood`, `Bundle`), `FulfillmentMode` compatibility rules, legacy `ListingKind` bridge, and fail-closed integer `SlaMetadata` validation.
+- **`src/accounts.blood`**: Unified verified human & AI agent accounts (`Human`, `AutonomousBot`, `Organization`, `Factory`, `LogisticsProvider`, `ComputeProvider`), non-zero 64-hex Ed25519 pubkey checks, GitHub handle/repo & `ce://git` bindings, `CE-SCOPE-20` visibility scopes, spoofed system-handle rejection, and checked follow/unfollow transitions blocking self-follow.
+- **`src/trust.blood`**: Web-of-Trust & peer attestation engine (`Vouch`, `ReviewAttestation`, `TrustProfileInput`) computing deterministic zero-float `0..=1000` trust scores with case/whitespace-normalized self-vouch, self-review, and duplicate-attestation defenses.
+- **`src/threads.blood`**: Social threads (`Discussion`, `VerifiedReview`, `ReleaseNote`, `RFQ`, `Bid`, `Bounty`), upvote/repost counters, moderation tombstones, competitive RFQ bid selector, and fail-closed secret/loopback leak scanner (`http://127.0.0.1`, `localhost`, `sk-`, `ghp_`, `AKIA`, PEM private keys).
+- **`src/supply_chain.blood`**:
+  - 6-stage fulfillment & logistics milestone tracker (`Quoted -> EscrowFunded -> Manufacturing -> QualityVerified -> InTransit -> Delivered`) with customs/DDP and delivery receipt hashes.
+  - Multi-item stack bundle quotes and affiliate/referral fee splits preserving `platform + referral + seller == gross` with zero overflow.
+  - 3-of-5 independent community dispute arbitration quorum blocking self-arbitration and enforcing `owner_sig_ref` passkey locks.
+  - Agent RFQ auto-negotiation envelope strictly enforcing `auto_stage_only == true` and preserving all 4 passkey locks (`Pay`, `SignLegal`, `PermanentDelete`, `ExternalSend`).
+- **`src/ffi.blood` & `bindings/ce_market_commerce.rs`**: Added 8 new fail-closed C-ABI exports (`cmc_trust_score`, `cmc_verify_vouch`, `cmc_referral_split_minor`, `cmc_bundle_seller_payout_minor`, `cmc_validate_github_handle`, `cmc_validate_ce_git_uri`, `cmc_contains_secret_or_loopback`, `cmc_rfq_bid_admissible`) alongside preserved v0.2.0 exports (`cmc_platform_fee_bps`, `cmc_is_valid_ce_uri`).
+- **`src/social_commerce_tests.blood`**: Added 10 comprehensive unit and adversarial test suites (27/27 total VM tests passing with 0 `blood lint` findings).
+
 ## [0.3.0] - 2026-12-28
 
 ### Security Hardening (`81b9c28`)

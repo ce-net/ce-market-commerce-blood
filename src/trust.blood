@@ -1,0 +1,313 @@
+namespace ce_market_commerce
+
+pub const MAX_TRUST_SCORE: u32 = 1000
+pub const BASE_TRUST_SCORE: u32 = 100
+pub const VERIFIED_ACCOUNT_BONUS: u32 = 50
+pub const HIGH_TRUST_VOUCHER_THRESHOLD: u32 = 700
+pub const MAX_RATING_STARS: u32 = 5
+pub const MAX_RATING_X100: u32 = 500
+pub const MAX_VOUCH_WEIGHT_BPS: u32 = 10000
+
+/// Peer endorsement attestation from one verified marketplace actor to another.
+@derive(Eq, std.Json)
+pub struct Vouch {
+    pub vouch_id: str,
+    pub voucher_id: str,
+    pub subject_id: str,
+    pub voucher_trust_score: u32,
+    pub weight_bps: u32,
+    pub reason: str,
+    pub created_at_s: u64,
+}
+
+/// Escrow-backed verified buyer review attestation (`1..=5` integer stars).
+@derive(Eq, std.Json)
+pub struct ReviewAttestation {
+    pub review_id: str,
+    pub order_id: str,
+    pub reviewer_id: str,
+    pub subject_id: str,
+    pub rating_stars: u32,
+    pub verified_buyer: bool,
+    pub created_at_s: u64,
+}
+
+/// Integer-only inputs for deterministic `0..=1000` trust score computation.
+@derive(Copy, Eq, std.Json)
+pub struct TrustProfileInput {
+    pub completed_escrows: u32,
+    pub verified_vouches: u32,
+    pub high_trust_vouches: u32,
+    pub verified_reviews_count: u32,
+    pub avg_rating_x100: u32,
+    pub sla_uptime_bps: u32,
+    pub disputes_lost: u32,
+    pub disputes_open: u32,
+    pub account_verified: bool,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum TrustError {
+    EmptyVoucher,
+    EmptySubject,
+    EmptyRef,
+    InvalidControlChar,
+    SelfVouchNotAllowed,
+    DuplicateVouchNotAllowed,
+    SelfReviewNotAllowed,
+    DuplicateReviewNotAllowed,
+    InvalidRating,
+    UnverifiedReviewNotAllowed,
+    InvalidTrustScore,
+    InvalidWeightBps,
+    InvalidUptimeBps,
+    InvalidVouchCounts,
+}
+
+priv fn norm_actor(s: str) -> str {
+    ascii_lower(s.trim())
+}
+
+/// Fail-closed validation of a peer `Vouch` against existing vouches:
+/// blocks empty/control-char refs, out-of-range scores/weights, case/whitespace-obfuscated
+/// self-vouches, and duplicate `(voucher_id, subject_id)` vouches.
+pub fn validate_vouch(vouch: Vouch, existing: [Vouch]) fails { TrustError } {
+    if vouch.vouch_id.trim().is_empty() || vouch.reason.trim().is_empty() {
+        fail .EmptyRef
+    }
+    if has_ctrl_char(vouch.vouch_id)
+        || has_ctrl_char(vouch.voucher_id)
+        || has_ctrl_char(vouch.subject_id)
+        || has_ctrl_char(vouch.reason)
+    {
+        fail .InvalidControlChar
+    }
+    let voucher_norm = norm_actor(vouch.voucher_id)
+    if voucher_norm.is_empty() {
+        fail .EmptyVoucher
+    }
+    let subject_norm = norm_actor(vouch.subject_id)
+    if subject_norm.is_empty() {
+        fail .EmptySubject
+    }
+    if voucher_norm == subject_norm {
+        fail .SelfVouchNotAllowed
+    }
+    if vouch.voucher_trust_score > MAX_TRUST_SCORE {
+        fail .InvalidTrustScore
+    }
+    if vouch.weight_bps == 0 || vouch.weight_bps > MAX_VOUCH_WEIGHT_BPS {
+        fail .InvalidWeightBps
+    }
+    for i in 0..existing.len() {
+        let prev: view Vouch = existing[i]
+        if norm_actor(prev.voucher_id) == voucher_norm && norm_actor(prev.subject_id) == subject_norm {
+            fail .DuplicateVouchNotAllowed
+        }
+    }
+}
+
+/// Fail-closed validation of an escrow-backed `ReviewAttestation`:
+/// requires `verified_buyer == true`, rating `1..=5`, blocks case/whitespace-obfuscated
+/// self-reviews, and rejects duplicate reviews on the same `(order_id, reviewer_id)`.
+pub fn validate_review_attestation(
+    review: ReviewAttestation,
+    existing: [ReviewAttestation],
+) fails { TrustError } {
+    if review.review_id.trim().is_empty() || review.order_id.trim().is_empty() {
+        fail .EmptyRef
+    }
+    if has_ctrl_char(review.review_id)
+        || has_ctrl_char(review.order_id)
+        || has_ctrl_char(review.reviewer_id)
+        || has_ctrl_char(review.subject_id)
+    {
+        fail .InvalidControlChar
+    }
+    let reviewer_norm = norm_actor(review.reviewer_id)
+    if reviewer_norm.is_empty() {
+        fail .EmptyVoucher
+    }
+    let subject_norm = norm_actor(review.subject_id)
+    if subject_norm.is_empty() {
+        fail .EmptySubject
+    }
+    if reviewer_norm == subject_norm {
+        fail .SelfReviewNotAllowed
+    }
+    if !review.verified_buyer {
+        fail .UnverifiedReviewNotAllowed
+    }
+    if review.rating_stars < 1 || review.rating_stars > MAX_RATING_STARS {
+        fail .InvalidRating
+    }
+    let order_norm = norm_actor(review.order_id)
+    for i in 0..existing.len() {
+        let prev: view ReviewAttestation = existing[i]
+        if norm_actor(prev.order_id) == order_norm && norm_actor(prev.reviewer_id) == reviewer_norm {
+            fail .DuplicateReviewNotAllowed
+        }
+    }
+}
+
+/// Deterministic zero-float integer trust score (`0..=1000`) combining:
+/// - Base + verified identity (`100..=150`)
+/// - Completed escrows (`0..=250`, capped at 17 escrows)
+/// - Independent & high-trust vouches (`0..=200`)
+/// - Verified buyer reviews weighted by volume (`0..=250`)
+/// - SLA uptime bps (`0..=150`)
+/// - Minus dispute penalties (`140` per lost dispute, `35` per open dispute), clamped to `0..=1000`.
+pub fn compute_trust_score(input: TrustProfileInput) -> u32 fails { TrustError } {
+    if input.avg_rating_x100 > MAX_RATING_X100 {
+        fail .InvalidRating
+    }
+    if input.sla_uptime_bps > MAX_VOUCH_WEIGHT_BPS {
+        fail .InvalidUptimeBps
+    }
+    if input.high_trust_vouches > input.verified_vouches {
+        fail .InvalidVouchCounts
+    }
+
+    let base_pts: u64 = if input.account_verified {
+        (BASE_TRUST_SCORE + VERIFIED_ACCOUNT_BONUS).to_u64()
+    } else {
+        BASE_TRUST_SCORE.to_u64()
+    }
+
+    // Completed escrows: 15 pts each, max 250
+    let escrow_raw: u64 = input.completed_escrows.to_u64() * 15
+    let escrow_pts: u64 = if escrow_raw > 250 { 250 } else { escrow_raw }
+
+    // Vouches: 12 pts per verified vouch + 18 extra pts per high-trust vouch, max 200
+    let vouch_raw: u64 =
+        (input.verified_vouches.to_u64() * 12) + (input.high_trust_vouches.to_u64() * 18)
+    let vouch_pts: u64 = if vouch_raw > 200 { 200 } else { vouch_raw }
+
+    // Verified reviews: scaled by rating (0..=250) and ramped up over first 5 reviews
+    let review_pts: u64 = if input.verified_reviews_count == 0 {
+        0
+    } else {
+        let vol: u64 = if input.verified_reviews_count > 5 {
+            5
+        } else {
+            input.verified_reviews_count.to_u64()
+        }
+        let rating_scaled: u64 = (input.avg_rating_x100.to_u64() * 250) / MAX_RATING_X100.to_u64()
+        (rating_scaled * vol) / 5
+    }
+
+    // SLA uptime: 0..=150
+    let sla_pts: u64 = (input.sla_uptime_bps.to_u64() * 150) / MAX_VOUCH_WEIGHT_BPS.to_u64()
+
+    let gross: u64 = base_pts + escrow_pts + vouch_pts + review_pts + sla_pts
+    let capped_gross: u64 = if gross > MAX_TRUST_SCORE.to_u64() {
+        MAX_TRUST_SCORE.to_u64()
+    } else {
+        gross
+    }
+
+    let penalty: u64 =
+        (input.disputes_lost.to_u64() * 140) + (input.disputes_open.to_u64() * 35)
+    if penalty >= capped_gross {
+        0
+    } else {
+        (capped_gross - penalty).to_u32()
+    }
+}
+
+/// Computes a subject's trust score directly from raw `Vouch` and `ReviewAttestation` slices,
+/// fail-closed ignoring/rejecting any self-vouches, duplicate vouchers, self-reviews,
+/// unverified reviews, or duplicate order reviews.
+pub fn compute_trust_score_from_records(
+    subject_id: str,
+    completed_escrows: u32,
+    sla_uptime_bps: u32,
+    disputes_lost: u32,
+    disputes_open: u32,
+    account_verified: bool,
+    vouches: [Vouch],
+    reviews: [ReviewAttestation],
+) -> u32 fails { TrustError } {
+    let subj = norm_actor(subject_id)
+    if subj.is_empty() || has_ctrl_char(subject_id) {
+        fail .EmptySubject
+    }
+
+    let seen_vouchers: Vec<str> = []
+    let valid_vouches: u32 = 0
+    let high_vouches: u32 = 0
+
+    for i in 0..vouches.len() {
+        let v: view Vouch = vouches[i]
+        let v_subj = norm_actor(v.subject_id)
+        let v_actor = norm_actor(v.voucher_id)
+        if v_subj != subj || v_actor.is_empty() || v_actor == subj {
+            continue
+        }
+        if v.voucher_trust_score > MAX_TRUST_SCORE || v.weight_bps == 0 || v.weight_bps > MAX_VOUCH_WEIGHT_BPS {
+            continue
+        }
+        let dup = for k in 0..seen_vouchers.len() {
+            if seen_vouchers[k] == v_actor {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            seen_vouchers.push(v_actor)
+            valid_vouches += 1
+            if v.voucher_trust_score >= HIGH_TRUST_VOUCHER_THRESHOLD {
+                high_vouches += 1
+            }
+        }
+    }
+
+    let seen_review_keys: Vec<str> = []
+    let valid_reviews: u32 = 0
+    let rating_sum: u64 = 0
+
+    for i in 0..reviews.len() {
+        let r: view ReviewAttestation = reviews[i]
+        let r_subj = norm_actor(r.subject_id)
+        let r_actor = norm_actor(r.reviewer_id)
+        let r_ord = norm_actor(r.order_id)
+        if r_subj != subj || r_actor.is_empty() || r_ord.is_empty() || r_actor == subj {
+            continue
+        }
+        if !r.verified_buyer || r.rating_stars < 1 || r.rating_stars > MAX_RATING_STARS {
+            continue
+        }
+        let key = "${r_ord}|${r_actor}"
+        let dup = for k in 0..seen_review_keys.len() {
+            if seen_review_keys[k] == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            seen_review_keys.push(key)
+            valid_reviews += 1
+            rating_sum += r.rating_stars.to_u64()
+        }
+    }
+
+    let avg_x100: u32 = if valid_reviews == 0 {
+        0
+    } else {
+        ((rating_sum * 100) / valid_reviews.to_u64()).to_u32()
+    }
+
+    compute_trust_score(TrustProfileInput {
+        completed_escrows: completed_escrows,
+        verified_vouches: valid_vouches,
+        high_trust_vouches: high_vouches,
+        verified_reviews_count: valid_reviews,
+        avg_rating_x100: avg_x100,
+        sla_uptime_bps: sla_uptime_bps,
+        disputes_lost: disputes_lost,
+        disputes_open: disputes_open,
+        account_verified: account_verified,
+    })?
+}

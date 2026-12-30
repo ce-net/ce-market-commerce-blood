@@ -1,0 +1,653 @@
+namespace ce_market_commerce
+
+pub const ARBITRATION_PANEL_SIZE: u64 = 5
+pub const ARBITRATION_QUORUM: u64 = 3
+
+/// 6-stage physical factory & logistics fulfillment milestone state machine.
+@derive(Copy, Eq, std.Json)
+pub enum FulfillmentStage {
+    Quoted,
+    EscrowFunded,
+    Manufacturing,
+    QualityVerified,
+    InTransit,
+    Delivered,
+}
+
+/// Fail-closed tracker for factory manufacturing, QC verification, customs/DDP, and delivery.
+@derive(Eq, std.Json)
+pub struct ShipmentTracker {
+    pub order_id: str,
+    pub factory_id: str,
+    pub carrier_id: str,
+    pub stage: FulfillmentStage,
+    pub escrow_ref: str,
+    pub mfg_batch_hash: str,
+    pub qc_report_hash: str,
+    pub tracking_code: str,
+    pub customs_ddp_proof_hash: str,
+    pub delivery_receipt_hash: str,
+    pub updated_at_s: u64,
+}
+
+/// Line item inside a multi-item stack bundle.
+@derive(Eq, std.Json)
+pub struct BundleItem {
+    pub listing_id: str,
+    pub seller_id: str,
+    pub unit_price_minor: u64,
+    pub qty: u64,
+    pub currency: Currency,
+}
+
+/// Exact integer split of a gross amount into platform fee, affiliate/referral fee, and seller payout.
+@derive(Copy, Eq, std.Json)
+pub struct ReferralSplit {
+    pub gross_minor: u64,
+    pub platform_fee_minor: u64,
+    pub referral_fee_minor: u64,
+    pub seller_payout_minor: u64,
+}
+
+/// Checked quote for a multi-item stack bundle with exact fee/referral conservation.
+@derive(Copy, Eq, std.Json)
+pub struct BundleQuote {
+    pub item_count: u64,
+    pub currency: Currency,
+    pub gross_minor: u64,
+    pub platform_fee_minor: u64,
+    pub referral_fee_minor: u64,
+    pub seller_payout_minor: u64,
+}
+
+/// Arbitration outcome selectable by independent 3-of-5 dispute arbiters.
+@derive(Copy, Eq, std.Json)
+pub enum ArbiterVerdict {
+    ReleaseToSeller,
+    RefundToBuyer,
+    SplitHalf,
+}
+
+/// Signed individual vote cast by one panel arbiter.
+@derive(Eq, std.Json)
+pub struct ArbiterVote {
+    pub arbiter_id: str,
+    pub verdict: ArbiterVerdict,
+    pub evidence_hash: str,
+    pub voted_at_s: u64,
+}
+
+/// Input metadata for opening a 3-of-5 arbitration case without swappable string params.
+@derive(Eq, std.Json)
+pub struct ArbitrationOpenRequest {
+    pub case_id: str,
+    pub order_id: str,
+    pub buyer_id: str,
+    pub seller_id: str,
+}
+
+/// Community 3-of-5 dispute arbitration case with mandatory passkey settlement lock.
+@derive(Eq, std.Json)
+pub struct DisputeCase {
+    pub case_id: str,
+    pub order_id: str,
+    pub buyer_id: str,
+    pub seller_id: str,
+    pub panel_arbiters: Vec<str>,
+    pub votes: Vec<ArbiterVote>,
+    pub resolved: bool,
+    pub final_verdict: Option<ArbiterVerdict>,
+    pub owner_sig_ref: str,
+}
+
+/// The four personal-signature passkey locks that no autonomous agent may ever bypass.
+@derive(Copy, Eq, std.Json)
+pub enum PasskeyAction {
+    Pay,
+    SignLegal,
+    PermanentDelete,
+    ExternalSend,
+}
+
+/// Autonomous agent RFQ negotiation envelope — strictly limited to staging proposals
+/// for human passkey approval (`auto_stage_only` must be `true`).
+@derive(Eq, std.Json)
+pub struct AgentNegotiationEnvelope {
+    pub agent_id: str,
+    pub buyer_id: str,
+    pub budget_ceiling_minor: u64,
+    pub max_unit_price_minor: u64,
+    pub required_qty: u64,
+    pub currency: Currency,
+    pub min_seller_trust: u32,
+    pub auto_stage_only: bool,
+}
+
+/// Incoming seller bid evaluated against an `AgentNegotiationEnvelope`.
+@derive(Eq, std.Json)
+pub struct AgentBidCandidate {
+    pub bid_id: str,
+    pub seller_id: str,
+    pub unit_price_minor: u64,
+    pub qty: u64,
+    pub currency: Currency,
+    pub seller_trust_score: u32,
+    pub requires_external_send: bool,
+}
+
+/// Admitted proposal staged for owner passkey review at `ce://approve`.
+@derive(Eq, std.Json)
+pub struct StagedProposal {
+    pub bid_id: str,
+    pub seller_id: str,
+    pub total_minor: u64,
+    pub currency: Currency,
+    pub staged_for_passkey_approval: bool,
+    pub blocked_passkey_action: PasskeyAction,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SupplyChainError {
+    EmptyRef,
+    InvalidControlChar,
+    InvalidStageTransition,
+    TimestampRegression,
+    EmptyBundle,
+    ZeroQuantity,
+    ZeroPrice,
+    CurrencyMismatch,
+    AmountOverflow,
+    InvalidFeeSplitBps,
+    InvalidPanelSize,
+    SelfArbitrationNotAllowed,
+    DuplicateArbiter,
+    ArbiterNotOnPanel,
+    DuplicateVote,
+    AlreadyResolved,
+    QuorumNotReached,
+    MissingOwnerSignature,
+    PasskeyBypassForbidden,
+    PasskeyLockedExternalSend,
+    SelfDealNotAllowed,
+    InsufficientQuantity,
+    UnitPriceExceedsCap,
+    BudgetCeilingExceeded,
+    InvalidTrustScore,
+    TrustScoreTooLow,
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { SupplyChainError } {
+    if a > std.u64.MAX - b {
+        fail .AmountOverflow
+    }
+    a + b
+}
+
+priv fn validate_ref(s: str) fails { SupplyChainError } {
+    if s.trim().is_empty() {
+        fail .EmptyRef
+    }
+    if has_ctrl_char(s) {
+        fail .InvalidControlChar
+    }
+}
+
+priv fn clone_tracker(t: ShipmentTracker) -> ShipmentTracker {
+    ShipmentTracker {
+        order_id: t.order_id.clone(),
+        factory_id: t.factory_id.clone(),
+        carrier_id: t.carrier_id.clone(),
+        stage: t.stage,
+        escrow_ref: t.escrow_ref.clone(),
+        mfg_batch_hash: t.mfg_batch_hash.clone(),
+        qc_report_hash: t.qc_report_hash.clone(),
+        tracking_code: t.tracking_code.clone(),
+        customs_ddp_proof_hash: t.customs_ddp_proof_hash.clone(),
+        delivery_receipt_hash: t.delivery_receipt_hash.clone(),
+        updated_at_s: t.updated_at_s,
+    }
+}
+
+// === 1. 6-Stage Fulfillment & Logistics Milestone Tracker ===
+
+/// Creates a new `ShipmentTracker` in stage 1 (`FulfillmentStage.Quoted`).
+pub fn create_shipment_tracker(
+    order_id: str,
+    factory_id: str,
+    carrier_id: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    validate_ref(order_id)?
+    validate_ref(factory_id)?
+    validate_ref(carrier_id)?
+    ShipmentTracker {
+        order_id: order_id.clone(),
+        factory_id: factory_id.clone(),
+        carrier_id: carrier_id.clone(),
+        stage: FulfillmentStage.Quoted,
+        escrow_ref: "",
+        mfg_batch_hash: "",
+        qc_report_hash: "",
+        tracking_code: "",
+        customs_ddp_proof_hash: "",
+        delivery_receipt_hash: "",
+        updated_at_s: now_s,
+    }
+}
+
+/// Stage 1 -> 2: `Quoted -> EscrowFunded` with non-empty escrow reference.
+pub fn advance_to_escrow_funded(
+    tracker: ShipmentTracker,
+    escrow_ref: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    if !(tracker.stage is FulfillmentStage.Quoted) {
+        fail .InvalidStageTransition
+    }
+    if now_s < tracker.updated_at_s {
+        fail .TimestampRegression
+    }
+    validate_ref(escrow_ref)?
+    let next = clone_tracker(tracker)
+    next.stage = FulfillmentStage.EscrowFunded
+    next.escrow_ref = escrow_ref.clone()
+    next.updated_at_s = now_s
+    next
+}
+
+/// Stage 2 -> 3: `EscrowFunded -> Manufacturing` with batch proof hash.
+pub fn advance_to_manufacturing(
+    tracker: ShipmentTracker,
+    mfg_batch_hash: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    if !(tracker.stage is FulfillmentStage.EscrowFunded) {
+        fail .InvalidStageTransition
+    }
+    if now_s < tracker.updated_at_s {
+        fail .TimestampRegression
+    }
+    validate_ref(mfg_batch_hash)?
+    let next = clone_tracker(tracker)
+    next.stage = FulfillmentStage.Manufacturing
+    next.mfg_batch_hash = mfg_batch_hash.clone()
+    next.updated_at_s = now_s
+    next
+}
+
+/// Stage 3 -> 4: `Manufacturing -> QualityVerified` with QC inspection report hash.
+pub fn advance_to_quality_verified(
+    tracker: ShipmentTracker,
+    qc_report_hash: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    if !(tracker.stage is FulfillmentStage.Manufacturing) {
+        fail .InvalidStageTransition
+    }
+    if now_s < tracker.updated_at_s {
+        fail .TimestampRegression
+    }
+    validate_ref(qc_report_hash)?
+    let next = clone_tracker(tracker)
+    next.stage = FulfillmentStage.QualityVerified
+    next.qc_report_hash = qc_report_hash.clone()
+    next.updated_at_s = now_s
+    next
+}
+
+/// Stage 4 -> 5: `QualityVerified -> InTransit` with carrier tracking code and customs/DDP proof hash.
+pub fn advance_to_in_transit(
+    tracker: ShipmentTracker,
+    tracking_code: str,
+    customs_ddp_proof_hash: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    if !(tracker.stage is FulfillmentStage.QualityVerified) {
+        fail .InvalidStageTransition
+    }
+    if now_s < tracker.updated_at_s {
+        fail .TimestampRegression
+    }
+    validate_ref(tracking_code)?
+    validate_ref(customs_ddp_proof_hash)?
+    let next = clone_tracker(tracker)
+    next.stage = FulfillmentStage.InTransit
+    next.tracking_code = tracking_code.clone()
+    next.customs_ddp_proof_hash = customs_ddp_proof_hash.clone()
+    next.updated_at_s = now_s
+    next
+}
+
+/// Stage 5 -> 6: `InTransit -> Delivered` with signed delivery receipt hash.
+pub fn advance_to_delivered(
+    tracker: ShipmentTracker,
+    delivery_receipt_hash: str,
+    now_s: u64,
+) -> ShipmentTracker fails { SupplyChainError } {
+    if !(tracker.stage is FulfillmentStage.InTransit) {
+        fail .InvalidStageTransition
+    }
+    if now_s < tracker.updated_at_s {
+        fail .TimestampRegression
+    }
+    validate_ref(delivery_receipt_hash)?
+    let next = clone_tracker(tracker)
+    next.stage = FulfillmentStage.Delivered
+    next.delivery_receipt_hash = delivery_receipt_hash.clone()
+    next.updated_at_s = now_s
+    next
+}
+
+// === 2. Multi-Item Stack Bundle Quote & Referral Split ===
+
+/// Exact zero-overflow integer split into platform fee, referral fee, and seller payout.
+/// Enforces `platform_bps + referral_bps <= MAX_FEE_BPS` and preserves the conservation invariant:
+/// `platform_fee_minor + referral_fee_minor + seller_payout_minor == gross_minor`.
+pub fn compute_referral_split(
+    gross_minor: u64,
+    platform_bps: u64,
+    referral_bps: u64,
+) -> ReferralSplit fails { SupplyChainError } {
+    let total_bps = checked_add_u64(platform_bps, referral_bps) catch {
+        SupplyChainError.AmountOverflow => fail .InvalidFeeSplitBps,
+        _ => fail .InvalidFeeSplitBps,
+    }
+    if total_bps > MAX_FEE_BPS {
+        fail .InvalidFeeSplitBps
+    }
+    let platform_fee = platform_fee_bps(gross_minor, platform_bps) catch {
+        MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
+        MoneyError.Overflow => fail .AmountOverflow,
+    }
+    let referral_fee = platform_fee_bps(gross_minor, referral_bps) catch {
+        MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
+        MoneyError.Overflow => fail .AmountOverflow,
+    }
+    let combined_fees = checked_add_u64(platform_fee, referral_fee)?
+    if combined_fees > gross_minor {
+        fail .AmountOverflow
+    }
+    let seller_payout = gross_minor - combined_fees
+    ReferralSplit {
+        gross_minor: gross_minor,
+        platform_fee_minor: platform_fee,
+        referral_fee_minor: referral_fee,
+        seller_payout_minor: seller_payout,
+    }
+}
+
+/// Computes a checked integer multi-item stack bundle quote with platform & affiliate referral split.
+pub fn quote_stack_bundle(
+    items: [BundleItem],
+    platform_bps: u64,
+    referral_bps: u64,
+) -> BundleQuote fails { SupplyChainError } {
+    if items.len() == 0 {
+        fail .EmptyBundle
+    }
+    let bundle_currency = items[0].currency
+    let gross: u64 = 0
+    for i in 0..items.len() {
+        let item: view BundleItem = items[i]
+        validate_ref(item.listing_id)?
+        validate_ref(item.seller_id)?
+        if item.currency != bundle_currency {
+            fail .CurrencyMismatch
+        }
+        if item.qty == 0 {
+            fail .ZeroQuantity
+        }
+        if item.unit_price_minor == 0 {
+            fail .ZeroPrice
+        }
+        let line_total = checked_mul_u64(item.unit_price_minor, item.qty) catch {
+            MoneyError.Overflow => fail .AmountOverflow,
+            MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
+        }
+        gross = checked_add_u64(gross, line_total)?
+    }
+    let split = compute_referral_split(gross, platform_bps, referral_bps)?
+    BundleQuote {
+        item_count: items.len(),
+        currency: bundle_currency,
+        gross_minor: split.gross_minor,
+        platform_fee_minor: split.platform_fee_minor,
+        referral_fee_minor: split.referral_fee_minor,
+        seller_payout_minor: split.seller_payout_minor,
+    }
+}
+
+// === 3. Community Dispute & 3-of-5 Arbitration Quorum ===
+
+/// Opens a 3-of-5 community dispute arbitration case with 5 distinct independent arbiters.
+/// Fail-closed: rejects buyer/seller self-arbitration (case/whitespace normalized) and duplicates.
+pub fn open_arbitration_case(
+    req: ArbitrationOpenRequest,
+    panel_arbiters: [str],
+) -> DisputeCase fails { SupplyChainError } {
+    validate_ref(req.case_id)?
+    validate_ref(req.order_id)?
+    validate_ref(req.buyer_id)?
+    validate_ref(req.seller_id)?
+    let buyer_norm = ascii_lower(req.buyer_id.trim())
+    let seller_norm = ascii_lower(req.seller_id.trim())
+    if buyer_norm == seller_norm {
+        fail .SelfDealNotAllowed
+    }
+    if panel_arbiters.len() != ARBITRATION_PANEL_SIZE {
+        fail .InvalidPanelSize
+    }
+    let panel: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..panel_arbiters.len() {
+        let arb = panel_arbiters[i]
+        validate_ref(arb)?
+        let arb_norm = ascii_lower(arb.trim())
+        if arb_norm == buyer_norm || arb_norm == seller_norm {
+            fail .SelfArbitrationNotAllowed
+        }
+        for k in 0..seen.len() {
+            if seen[k] == arb_norm {
+                fail .DuplicateArbiter
+            }
+        }
+        seen.push(arb_norm)
+        panel.push(arb.clone())
+    }
+    DisputeCase {
+        case_id: req.case_id.clone(),
+        order_id: req.order_id.clone(),
+        buyer_id: req.buyer_id.clone(),
+        seller_id: req.seller_id.clone(),
+        panel_arbiters: panel,
+        votes: [],
+        resolved: false,
+        final_verdict: .None,
+        owner_sig_ref: "",
+    }
+}
+
+priv fn clone_dispute(d: DisputeCase) -> DisputeCase {
+    let panel: Vec<str> = []
+    for i in 0..d.panel_arbiters.len() {
+        panel.push(d.panel_arbiters[i].clone())
+    }
+    let votes: Vec<ArbiterVote> = []
+    for i in 0..d.votes.len() {
+        let v: view ArbiterVote = d.votes[i]
+        votes.push(ArbiterVote {
+            arbiter_id: v.arbiter_id.clone(),
+            verdict: v.verdict,
+            evidence_hash: v.evidence_hash.clone(),
+            voted_at_s: v.voted_at_s,
+        })
+    }
+    DisputeCase {
+        case_id: d.case_id.clone(),
+        order_id: d.order_id.clone(),
+        buyer_id: d.buyer_id.clone(),
+        seller_id: d.seller_id.clone(),
+        panel_arbiters: panel,
+        votes: votes,
+        resolved: d.resolved,
+        final_verdict: d.final_verdict,
+        owner_sig_ref: d.owner_sig_ref.clone(),
+    }
+}
+
+/// Records an independent panel arbiter's vote, blocking self-arbitration, non-panel voters,
+/// duplicate votes, and votes after resolution.
+pub fn cast_arbiter_vote(dispute: DisputeCase, vote: ArbiterVote) -> DisputeCase fails { SupplyChainError } {
+    if dispute.resolved {
+        fail .AlreadyResolved
+    }
+    validate_ref(vote.arbiter_id)?
+    validate_ref(vote.evidence_hash)?
+    let arb_norm = ascii_lower(vote.arbiter_id.trim())
+    let buyer_norm = ascii_lower(dispute.buyer_id.trim())
+    let seller_norm = ascii_lower(dispute.seller_id.trim())
+    if arb_norm == buyer_norm || arb_norm == seller_norm {
+        fail .SelfArbitrationNotAllowed
+    }
+    let on_panel = for i in 0..dispute.panel_arbiters.len() {
+        if ascii_lower(dispute.panel_arbiters[i].trim()) == arb_norm {
+            break true
+        }
+    } else {
+        false
+    }
+    if !on_panel {
+        fail .ArbiterNotOnPanel
+    }
+    for i in 0..dispute.votes.len() {
+        if ascii_lower(dispute.votes[i].arbiter_id.trim()) == arb_norm {
+            fail .DuplicateVote
+        }
+    }
+    let next = clone_dispute(dispute)
+    next.votes.push(ArbiterVote {
+        arbiter_id: vote.arbiter_id.clone(),
+        verdict: vote.verdict,
+        evidence_hash: vote.evidence_hash.clone(),
+        voted_at_s: vote.voted_at_s,
+    })
+    next
+}
+
+/// Tallies votes and returns `.Some(verdict)` once any verdict reaches the 3-of-5 quorum.
+pub fn tally_arbitration_quorum(dispute: DisputeCase) -> Option<ArbiterVerdict> {
+    let release_votes: u64 = 0
+    let refund_votes: u64 = 0
+    let split_votes: u64 = 0
+    for i in 0..dispute.votes.len() {
+        match dispute.votes[i].verdict {
+            ArbiterVerdict.ReleaseToSeller => release_votes += 1,
+            ArbiterVerdict.RefundToBuyer => refund_votes += 1,
+            ArbiterVerdict.SplitHalf => split_votes += 1,
+        }
+    }
+    if release_votes >= ARBITRATION_QUORUM {
+        .Some(ArbiterVerdict.ReleaseToSeller)
+    } else if refund_votes >= ARBITRATION_QUORUM {
+        .Some(ArbiterVerdict.RefundToBuyer)
+    } else if split_votes >= ARBITRATION_QUORUM {
+        .Some(ArbiterVerdict.SplitHalf)
+    } else {
+        .None
+    }
+}
+
+/// Executes settlement for a dispute once 3-of-5 quorum is reached.
+/// Enforces personal-signature passkey lock by requiring a valid `owner_sig_ref`.
+pub fn execute_arbitration_settlement(
+    dispute: DisputeCase,
+    owner_sig_ref: str,
+) -> DisputeCase fails { SupplyChainError } {
+    if dispute.resolved {
+        fail .AlreadyResolved
+    }
+    let .Some(verdict) = tally_arbitration_quorum(dispute) else {
+        fail .QuorumNotReached
+    }
+    if owner_sig_ref.trim().is_empty() || has_ctrl_char(owner_sig_ref) {
+        fail .MissingOwnerSignature
+    }
+    let next = clone_dispute(dispute)
+    next.resolved = true
+    next.final_verdict = .Some(verdict)
+    next.owner_sig_ref = owner_sig_ref.clone()
+    next
+}
+
+// === 4. Agent RFQ Auto-Negotiation Envelope (Auto-Stage Only; Passkey-Safe) ===
+
+/// All four personal-signature actions (`Pay`, `SignLegal`, `PermanentDelete`, `ExternalSend`)
+/// remain unconditionally locked behind human passkey approval.
+pub fn is_passkey_locked(action: PasskeyAction) -> bool {
+    match action {
+        PasskeyAction.Pay => true,
+        PasskeyAction.SignLegal => true,
+        PasskeyAction.PermanentDelete => true,
+        PasskeyAction.ExternalSend => true,
+    }
+}
+
+/// Evaluates an incoming seller bid against an autonomous agent's RFQ negotiation envelope.
+/// Strictly enforces `auto_stage_only == true`, blocks `ExternalSend`, enforces budget ceiling,
+/// max unit price, required quantity, currency match, self-deal prevention, and min trust score.
+/// Returns a `StagedProposal` queued for human passkey approval (`Pay` lock preserved).
+pub fn evaluate_agent_rfq_bid(
+    env: AgentNegotiationEnvelope,
+    bid: AgentBidCandidate,
+) -> StagedProposal fails { SupplyChainError } {
+    if !env.auto_stage_only {
+        fail .PasskeyBypassForbidden
+    }
+    if bid.requires_external_send {
+        fail .PasskeyLockedExternalSend
+    }
+    validate_ref(env.agent_id)?
+    validate_ref(env.buyer_id)?
+    validate_ref(bid.bid_id)?
+    validate_ref(bid.seller_id)?
+
+    let seller_norm = ascii_lower(bid.seller_id.trim())
+    let buyer_norm = ascii_lower(env.buyer_id.trim())
+    let agent_norm = ascii_lower(env.agent_id.trim())
+    if seller_norm == buyer_norm || seller_norm == agent_norm {
+        fail .SelfDealNotAllowed
+    }
+    if env.min_seller_trust > MAX_TRUST_SCORE || bid.seller_trust_score > MAX_TRUST_SCORE {
+        fail .InvalidTrustScore
+    }
+    if bid.seller_trust_score < env.min_seller_trust {
+        fail .TrustScoreTooLow
+    }
+    if bid.currency != env.currency {
+        fail .CurrencyMismatch
+    }
+    if env.required_qty == 0 || bid.qty < env.required_qty {
+        fail .InsufficientQuantity
+    }
+    if bid.unit_price_minor == 0 {
+        fail .ZeroPrice
+    }
+    if bid.unit_price_minor > env.max_unit_price_minor {
+        fail .UnitPriceExceedsCap
+    }
+    let total = checked_mul_u64(bid.unit_price_minor, env.required_qty) catch {
+        MoneyError.Overflow => fail .AmountOverflow,
+        MoneyError.InvalidFeeBps => fail .InvalidFeeSplitBps,
+    }
+    if total > env.budget_ceiling_minor {
+        fail .BudgetCeilingExceeded
+    }
+    StagedProposal {
+        bid_id: bid.bid_id.clone(),
+        seller_id: bid.seller_id.clone(),
+        total_minor: total,
+        currency: bid.currency,
+        staged_for_passkey_approval: true,
+        blocked_passkey_action: PasskeyAction.Pay,
+    }
+}
