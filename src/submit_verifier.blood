@@ -1233,11 +1233,12 @@ pub fn validate_submit_passkey_sig(
     if contains_submit_secret_or_local_leak(sig_ref) {
         fail .SecretOrLoopbackDetected
     }
-    let suffix = sig_ref[prefix.len()..sig_ref.len()]
-    if suffix.len() < SUBMIT_MIN_SIG_SUFFIX_LEN {
+    let suffix_len = sig_ref.len() - prefix.len()
+    if suffix_len < SUBMIT_MIN_SIG_SUFFIX_LEN {
         fail .PasskeyRequired { lock: lock, approve_uri: SUBMIT_APPROVE_URI }
     }
-    let low = ascii_lower(suffix)
+    let low_full = ascii_lower(sig_ref)
+    let low = low_full[prefix.len()..low_full.len()]
     if low.contains("bot")
         || low.contains("agent")
         || low.contains("auto")
